@@ -1,0 +1,8 @@
+{
+  "name": "MoreRoad",
+  "description": "Pre-commitment reality router and Git-style decision branching workspace powered by hybrid on-device and Gemini cloud inference.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
