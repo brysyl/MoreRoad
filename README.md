@@ -60,7 +60,11 @@ flowchart TD
     F --> G["Tier 3: Anonymized Counterfactual Synthesis (Road 0, Road A, Road B)"]
     G --> H["Sovereign Merge / Discard Gate (IndexedDB Vault + Firestore Sync)"]
 
-Architectural Layers
+```
+
+---
+
+## Architectural Layers
  * Tier 1 — Local Crossroads Interceptor & PII Sanitizer (firebase/ai):
    * Uses getAI(app, { backend: new GoogleAIBackend() }) and getGenerativeModel(ai, { mode: "prefer_on_device" }) to extract commitment hours, deliverables, timelines, and commercial terms while stripping client names, emails, account numbers, and raw sensitive text locally before external requests occur.
    * Chunks long inputs deterministically to stay within on-device context limits and surfaces the live inferenceSource (ON_DEVICE vs. IN_CLOUD) alongside latency telemetry.
@@ -76,6 +80,9 @@ Performance & Reliability Engineering
  * Lean Bundle & Code Splitting: Vite bundles static web assets cleanly for fast CDN delivery via Firebase Hosting on the free Spark plan, while keeping the Manifest V3 Chrome Extension self-contained with zero remote script execution.
  * Human-in-the-Loop Merge/Discard Gate: Users explicitly approve a trajectory to merge into their active plan or discard unchosen forks so experimental branches do not pollute live state.
 Repository Structure
+
+```
+
 MoreRoad/
 ├── .devcontainer/
 │   └── devcontainer.json          # Dev container config (Node 22, Firebase CLI)
