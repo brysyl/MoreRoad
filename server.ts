@@ -30,8 +30,74 @@ function isValidSimulationPayload(body: unknown): body is SimulationRequestPaylo
   );
 }
 
+function toNormalizedOrigin(rawUrl: string | undefined): string | null {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed || trimmed === "MY_APP_URL") return null;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return null;
+  }
+}
+
+function buildAllowedCorsOrigins(): Set<string> {
+  const allowed = new Set<string>([
+    "https://moreroad.web.app",
+    "https://moreroad.firebaseapp.com",
+  ]);
+
+  const appOrigin = toNormalizedOrigin(process.env.APP_URL);
+  if (appOrigin) {
+    allowed.add(appOrigin);
+  }
+
+  const extra = process.env.ALLOWED_ORIGINS?.split(",") ?? [];
+  for (const candidate of extra) {
+    const origin = toNormalizedOrigin(candidate);
+    if (origin) {
+      allowed.add(origin);
+    }
+  }
+
+  return allowed;
+}
+
+function isOriginAllowed(originHeader: string, allowlist: Set<string>): boolean {
+  if (allowlist.has(originHeader)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(originHeader);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function startServer(): Promise<void> {
   const app = express();
+  const corsAllowlist = buildAllowedCorsOrigins();
+
+  app.use("/api", (req: Request, res: Response, next) => {
+    const requestOrigin = req.headers.origin;
+    if (typeof requestOrigin === "string" && isOriginAllowed(requestOrigin, corsAllowlist)) {
+      res.setHeader("Access-Control-Allow-Origin", requestOrigin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+    }
+
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+
+    next();
+  });
+
   app.use(express.json({ limit: "256kb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {

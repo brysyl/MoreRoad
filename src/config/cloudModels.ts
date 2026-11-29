@@ -159,23 +159,82 @@ export function getCloudGeminiModelDisplayName(modelId: string): string {
   return modelId;
 }
 
-function readClientViteModelEnv(): string | undefined {
-  try {
-    const meta = import.meta as unknown as {
-      env?: Record<string, string | undefined>;
+function readClientViteEnv(
+  key: "VITE_GEMINI_CLOUD_MODEL" | "VITE_API_BASE_URL"
+): string | undefined {
+  if (key === "VITE_API_BASE_URL") {
+    return import.meta.env ? import.meta.env.VITE_API_BASE_URL : undefined;
+  }
+  return import.meta.env ? import.meta.env.VITE_GEMINI_CLOUD_MODEL : undefined;
+}
+
+export interface ClientApiBaseUrlResult {
+  baseUrl: string;
+  endpointMode: "same-origin" | "remote-api";
+  endpointOrigin?: string;
+  error: string | null;
+}
+
+export function resolveClientApiBaseUrl(): ClientApiBaseUrlResult {
+  const raw = readClientViteEnv("VITE_API_BASE_URL")?.trim() ?? "";
+  if (raw.length === 0) {
+    return {
+      baseUrl: "",
+      endpointMode: "same-origin",
+      error: null,
     };
-    return meta?.env?.VITE_GEMINI_CLOUD_MODEL;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return {
+        baseUrl: "",
+        endpointMode: "remote-api",
+        error: `Configured VITE_API_BASE_URL "${raw}" must use https:// or http://.`,
+      };
+    }
+    const cleanBase = raw.replace(/\/+$/, "");
+    return {
+      baseUrl: cleanBase,
+      endpointMode: "remote-api",
+      endpointOrigin: parsed.origin,
+      error: null,
+    };
   } catch {
-    return undefined;
+    return {
+      baseUrl: "",
+      endpointMode: "remote-api",
+      error: `Configured VITE_API_BASE_URL "${raw}" is not a valid URL.`,
+    };
   }
 }
 
 export function getInitialClientCloudStatus(): CloudGeminiStatus {
-  const viteModel = readClientViteModelEnv();
+  const apiConfig = resolveClientApiBaseUrl();
+  const viteModel = readClientViteEnv("VITE_GEMINI_CLOUD_MODEL");
   const validation = validateCloudGeminiModel(
     viteModel,
     CLOUD_GEMINI_ENV_VARS.clientDisplayModel
   );
+
+  if (apiConfig.error) {
+    return {
+      supported: false,
+      status: "error",
+      model: validation.valid ? validation.model : validation.rawModel,
+      modelDisplayName: validation.valid ? validation.displayName : undefined,
+      configuredVia:
+        validation.valid && validation.source === "env"
+          ? "VITE_GEMINI_CLOUD_MODEL"
+          : "default",
+      endpointMode: "remote-api",
+      errorCode: "API_UNREACHABLE",
+      sdkReady: false,
+      reason: apiConfig.error,
+      checkedAt: null,
+    };
+  }
 
   if (!validation.valid) {
     return {
@@ -183,6 +242,8 @@ export function getInitialClientCloudStatus(): CloudGeminiStatus {
       status: "error",
       model: validation.rawModel,
       configuredVia: "VITE_GEMINI_CLOUD_MODEL",
+      endpointMode: apiConfig.endpointMode,
+      endpointOrigin: apiConfig.endpointOrigin,
       errorCode: "INVALID_MODEL",
       sdkReady: false,
       reason: validation.error,
@@ -197,8 +258,12 @@ export function getInitialClientCloudStatus(): CloudGeminiStatus {
     modelDisplayName: validation.displayName,
     configuredVia:
       validation.source === "env" ? "VITE_GEMINI_CLOUD_MODEL" : "default",
+    endpointMode: apiConfig.endpointMode,
+    endpointOrigin: apiConfig.endpointOrigin,
     sdkReady: false,
-    reason: `Verifying server ${CLOUD_GEMINI_ENV_VARS.apiKey} and ${CLOUD_GEMINI_ENV_VARS.model} (${validation.displayName})...`,
+    reason: apiConfig.endpointOrigin
+      ? `Verifying remote Cloud Gemini API (${apiConfig.endpointOrigin}) for ${validation.displayName}...`
+      : `Verifying server ${CLOUD_GEMINI_ENV_VARS.apiKey} and ${CLOUD_GEMINI_ENV_VARS.model} (${validation.displayName})...`,
     checkedAt: null,
   };
 }

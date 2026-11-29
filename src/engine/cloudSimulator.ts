@@ -2,6 +2,7 @@ import {
   DEFAULT_CLOUD_GEMINI_MODEL,
   getCloudGeminiModelDisplayName,
   getInitialClientCloudStatus,
+  resolveClientApiBaseUrl,
 } from "../config/cloudModels.ts";
 import type {
   BranchComparisonSynthesis,
@@ -48,18 +49,11 @@ function isValidOutputShape(data: unknown): data is BranchSimulationOutput {
 }
 
 function resolveApiEndpoint(path: "/api/health" | "/api/simulate" | "/api/compare"): string {
-  try {
-    const meta = import.meta as unknown as {
-      env?: Record<string, string | undefined>;
-    };
-    const base = meta?.env?.VITE_API_BASE_URL?.trim();
-    if (base && base.length > 0) {
-      return `${base.replace(/\/+$/, "")}${path}`;
-    }
-  } catch {
-    // Non-Vite runtime fallback
+  const apiConfig = resolveClientApiBaseUrl();
+  if (apiConfig.error) {
+    throw new CloudSimulatorError(apiConfig.error, "INVALID_API_URL", 400);
   }
-  return path;
+  return apiConfig.baseUrl ? `${apiConfig.baseUrl}${path}` : path;
 }
 
 function isJsonContentType(response: Response): boolean {
@@ -72,6 +66,7 @@ export async function detectCloudGeminiReadiness(
 ): Promise<CloudGeminiStatus> {
   const checkedAt = new Date().toISOString();
   const initialClientStatus = getInitialClientCloudStatus();
+  const apiConfig = resolveClientApiBaseUrl();
 
   if (initialClientStatus.status === "error") {
     return {
@@ -95,20 +90,23 @@ export async function detectCloudGeminiReadiness(
         } | null)
       : null;
 
-    // Static hosting (e.g. Firebase Hosting moreroad.web.app) rewrites unknown /api/*
-    // paths to index.html (200 text/html) or returns 404. Treat that honestly as
-    // an unreachable backend API rather than a model configuration error.
+    // Static hosting (e.g. Firebase Hosting moreroad.web.app) without VITE_API_BASE_URL
+    // rewrites unknown /api/* paths to index.html (200 text/html) or returns 404.
     if (!response.ok || !data || data.ok !== true) {
+      const hasRemote = apiConfig.endpointMode === "remote-api";
       return {
         supported: false,
         status: "offline",
         model: initialClientStatus.model,
         modelDisplayName: initialClientStatus.modelDisplayName,
         configuredVia: initialClientStatus.configuredVia,
+        endpointMode: hasRemote ? "remote-api" : "static-local",
+        endpointOrigin: apiConfig.endpointOrigin,
         errorCode: "API_UNREACHABLE",
         sdkReady: false,
-        reason:
-          "Cloud simulation API (/api/health) is not mounted on this host. Deterministic local guardrails remain active; set VITE_API_BASE_URL to attach a Cloud Gemini server.",
+        reason: hasRemote
+          ? `Remote Cloud API (${apiConfig.endpointOrigin}) returned HTTP ${response.status} or non-JSON response. Deterministic local guardrails remain active.`
+          : "Cloud simulation API (/api/health) is not mounted on this static host. Deterministic local guardrails remain active; set VITE_API_BASE_URL to connect a remote Express Cloud Gemini backend.",
         checkedAt,
       };
     }
@@ -133,11 +131,15 @@ export async function detectCloudGeminiReadiness(
             ? cg.modelDisplayName
             : getCloudGeminiModelDisplayName(cg.model),
         configuredVia: cg.configuredVia,
+        endpointMode: apiConfig.endpointMode,
+        endpointOrigin: apiConfig.endpointOrigin,
         errorCode: cg.errorCode,
         sdkReady: Boolean(cg.sdkReady),
         reason:
           typeof cg.reason === "string"
-            ? cg.reason
+            ? apiConfig.endpointOrigin
+              ? `${cg.reason} Connected via ${apiConfig.endpointOrigin}.`
+              : cg.reason
             : "Cloud Gemini readiness status verified.",
         checkedAt: typeof cg.checkedAt === "string" ? cg.checkedAt : checkedAt,
       };
@@ -151,6 +153,8 @@ export async function detectCloudGeminiReadiness(
         DEFAULT_CLOUD_GEMINI_MODEL
       ),
       configuredVia: "default",
+      endpointMode: apiConfig.endpointMode,
+      endpointOrigin: apiConfig.endpointOrigin,
       errorCode: data.cloudGeminiConfigured ? undefined : "MISSING_API_KEY",
       sdkReady: Boolean(data.cloudGeminiConfigured),
       reason: data.cloudGeminiConfigured
@@ -159,12 +163,15 @@ export async function detectCloudGeminiReadiness(
       checkedAt,
     };
   } catch (err) {
+    const hasRemote = apiConfig.endpointMode === "remote-api";
     return {
       supported: false,
       status: "offline",
       model: initialClientStatus.model,
       modelDisplayName: initialClientStatus.modelDisplayName,
       configuredVia: initialClientStatus.configuredVia,
+      endpointMode: hasRemote ? "remote-api" : "static-local",
+      endpointOrigin: apiConfig.endpointOrigin,
       errorCode: "API_UNREACHABLE",
       sdkReady: false,
       reason:

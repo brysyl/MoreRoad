@@ -102,13 +102,15 @@ export function TelemetryBar({ onOpenPiiModal }: TelemetryBarProps) {
               title={telemetry.cloudStatus.reason}
             >
               {telemetry.cloudStatus.supported
-                ? `active (${telemetry.cloudStatus.model})`
+                ? `active (${telemetry.cloudStatus.model}${telemetry.cloudStatus.endpointMode === "remote-api" ? " · remote" : ""})`
                 : telemetry.cloudStatus.status === "checking"
                   ? `verifying (${telemetry.cloudStatus.model})`
                   : telemetry.cloudStatus.status === "unconfigured"
                     ? "Set GEMINI_API_KEY"
                     : telemetry.cloudStatus.status === "offline"
-                      ? "offline (Local Mode)"
+                      ? telemetry.cloudStatus.endpointMode === "remote-api"
+                        ? "remote unreachable (Local Mode)"
+                        : "offline (Local Mode)"
                       : `Config Error (${telemetry.cloudStatus.model})`}
             </span>
           </div>

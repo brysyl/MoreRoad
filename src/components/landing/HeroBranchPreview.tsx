@@ -290,7 +290,8 @@ export function HeroBranchPreview({
           <span className="text-zinc-300">
             Runtime:{" "}
             <span className="text-emerald-400">
-              Cloud Gemini Fallback (active · {cloudStatus.modelDisplayName ?? "Gemini 4"} · {cloudStatus.model})
+              Cloud Gemini Fallback (active · {cloudStatus.modelDisplayName ?? "Gemini 4"} · {cloudStatus.model}
+              {cloudStatus.endpointMode === "remote-api" ? " · Remote API" : ""})
             </span>
           </span>
         </>
@@ -321,7 +322,7 @@ export function HeroBranchPreview({
           <span className="text-zinc-300">
             Runtime:{" "}
             <span className="text-amber-400">
-              Cloud Gemini Fallback (Set GEMINI_API_KEY in Secrets)
+              Cloud Gemini Fallback (Set GEMINI_API_KEY on Server)
             </span>
           </span>
         </>
@@ -335,7 +336,9 @@ export function HeroBranchPreview({
           <span className="text-zinc-300">
             Runtime:{" "}
             <span className="text-cyan-400">
-              Deterministic Local Engine (Static Host · Cloud API offline)
+              {cloudStatus.endpointMode === "remote-api"
+                ? "Deterministic Local Engine (Remote API unreachable)"
+                : "Deterministic Local Engine (Static Host · Cloud API offline)"}
             </span>
           </span>
         </>
