@@ -188,7 +188,10 @@ export function HeroBranchPreview({
   };
 
   const handleRunLiveEvaluation = async () => {
-    if (!cloudStatus.supported && !nanoStatus.supported) {
+    if (
+      !nanoStatus.supported &&
+      (cloudStatus.status === "error" || cloudStatus.status === "unconfigured")
+    ) {
       setEvalError(cloudStatus.reason);
       return;
     }
@@ -319,6 +322,20 @@ export function HeroBranchPreview({
             Runtime:{" "}
             <span className="text-amber-400">
               Cloud Gemini Fallback (Set GEMINI_API_KEY in Secrets)
+            </span>
+          </span>
+        </>
+      );
+    }
+
+    if (cloudStatus.status === "offline") {
+      return (
+        <>
+          <Cpu className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+          <span className="text-zinc-300">
+            Runtime:{" "}
+            <span className="text-cyan-400">
+              Deterministic Local Engine (Static Host · Cloud API offline)
             </span>
           </span>
         </>

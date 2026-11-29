@@ -69,6 +69,7 @@ export function getCloudGeminiReadiness(): CloudGeminiStatus {
       status: "error",
       model: validation.rawModel,
       configuredVia: envVarName,
+      errorCode: "INVALID_MODEL",
       sdkReady: false,
       reason: validation.error,
       checkedAt,
@@ -86,6 +87,7 @@ export function getCloudGeminiReadiness(): CloudGeminiStatus {
       model: validation.model,
       modelDisplayName: validation.displayName,
       configuredVia,
+      errorCode: "MISSING_API_KEY",
       sdkReady: false,
       reason: `Missing ${CLOUD_GEMINI_ENV_VARS.apiKey} environment variable. Configure ${CLOUD_GEMINI_ENV_VARS.apiKey} in AI Studio Settings > Secrets (or .env) to enable Cloud Gemini (${validation.displayName}).`,
       checkedAt,
@@ -118,6 +120,7 @@ export function getCloudGeminiReadiness(): CloudGeminiStatus {
       model: validation.model,
       modelDisplayName: validation.displayName,
       configuredVia,
+      errorCode: "SDK_ERROR",
       sdkReady: false,
       reason:
         err instanceof Error

@@ -47,55 +47,93 @@ function isValidOutputShape(data: unknown): data is BranchSimulationOutput {
   );
 }
 
+function resolveApiEndpoint(path: "/api/health" | "/api/simulate" | "/api/compare"): string {
+  try {
+    const meta = import.meta as unknown as {
+      env?: Record<string, string | undefined>;
+    };
+    const base = meta?.env?.VITE_API_BASE_URL?.trim();
+    if (base && base.length > 0) {
+      return `${base.replace(/\/+$/, "")}${path}`;
+    }
+  } catch {
+    // Non-Vite runtime fallback
+  }
+  return path;
+}
+
+function isJsonContentType(response: Response): boolean {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  return contentType.includes("application/json");
+}
+
 export async function detectCloudGeminiReadiness(
   signal?: AbortSignal
 ): Promise<CloudGeminiStatus> {
   const checkedAt = new Date().toISOString();
   const initialClientStatus = getInitialClientCloudStatus();
 
+  if (initialClientStatus.status === "error") {
+    return {
+      ...initialClientStatus,
+      checkedAt,
+    };
+  }
+
   try {
-    const response = await fetch("/api/health", {
+    const response = await fetch(resolveApiEndpoint("/api/health"), {
       method: "GET",
       headers: { Accept: "application/json" },
       signal,
     });
 
-    const data = (await response.json().catch(() => null)) as {
-      ok?: boolean;
-      cloudGeminiConfigured?: boolean;
-      cloudGemini?: Partial<CloudGeminiStatus>;
-    } | null;
+    const data = isJsonContentType(response)
+      ? ((await response.json().catch(() => null)) as {
+          ok?: boolean;
+          cloudGeminiConfigured?: boolean;
+          cloudGemini?: Partial<CloudGeminiStatus>;
+        } | null)
+      : null;
 
+    // Static hosting (e.g. Firebase Hosting moreroad.web.app) rewrites unknown /api/*
+    // paths to index.html (200 text/html) or returns 404. Treat that honestly as
+    // an unreachable backend API rather than a model configuration error.
     if (!response.ok || !data || data.ok !== true) {
       return {
         supported: false,
-        status: "error",
+        status: "offline",
         model: initialClientStatus.model,
         modelDisplayName: initialClientStatus.modelDisplayName,
         configuredVia: initialClientStatus.configuredVia,
+        errorCode: "API_UNREACHABLE",
         sdkReady: false,
-        reason: `Health probe returned status ${response.status}.`,
+        reason:
+          "Cloud simulation API (/api/health) is not mounted on this host. Deterministic local guardrails remain active; set VITE_API_BASE_URL to attach a Cloud Gemini server.",
         checkedAt,
       };
     }
 
     const cg = data.cloudGemini;
     if (cg && typeof cg.status === "string" && typeof cg.model === "string") {
+      const normalizedStatus =
+        cg.status === "active" ||
+        cg.status === "unconfigured" ||
+        cg.status === "offline" ||
+        cg.status === "error" ||
+        cg.status === "checking"
+          ? cg.status
+          : "error";
+
       return {
         supported: Boolean(cg.supported && cg.sdkReady),
-        status:
-          cg.status === "active" ||
-          cg.status === "unconfigured" ||
-          cg.status === "error" ||
-          cg.status === "checking"
-            ? cg.status
-            : "error",
+        status: normalizedStatus,
         model: cg.model,
         modelDisplayName:
           typeof cg.modelDisplayName === "string"
             ? cg.modelDisplayName
             : getCloudGeminiModelDisplayName(cg.model),
         configuredVia: cg.configuredVia,
+        errorCode: cg.errorCode,
         sdkReady: Boolean(cg.sdkReady),
         reason:
           typeof cg.reason === "string"
@@ -113,6 +151,7 @@ export async function detectCloudGeminiReadiness(
         DEFAULT_CLOUD_GEMINI_MODEL
       ),
       configuredVia: "default",
+      errorCode: data.cloudGeminiConfigured ? undefined : "MISSING_API_KEY",
       sdkReady: Boolean(data.cloudGeminiConfigured),
       reason: data.cloudGeminiConfigured
         ? `Cloud Gemini fallback active using ${DEFAULT_CLOUD_GEMINI_MODEL}.`
@@ -122,15 +161,16 @@ export async function detectCloudGeminiReadiness(
   } catch (err) {
     return {
       supported: false,
-      status: "error",
+      status: "offline",
       model: initialClientStatus.model,
       modelDisplayName: initialClientStatus.modelDisplayName,
       configuredVia: initialClientStatus.configuredVia,
+      errorCode: "API_UNREACHABLE",
       sdkReady: false,
       reason:
         err instanceof Error
-          ? `Cloud fallback health check failed: ${err.message}`
-          : "Cloud fallback health check failed.",
+          ? `Cloud API endpoint unreachable (${err.message}). Deterministic local guardrails remain active.`
+          : "Cloud API endpoint unreachable. Deterministic local guardrails remain active.",
       checkedAt,
     };
   }
@@ -148,12 +188,20 @@ export async function runCloudSimulation(
   signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   try {
-    const response = await fetch("/api/simulate", {
+    const response = await fetch(resolveApiEndpoint("/api/simulate"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       signal: timeoutController.signal,
     });
+
+    if (!isJsonContentType(response)) {
+      throw new CloudSimulatorError(
+        "Cloud simulation backend (/api/simulate) is unavailable on this static host.",
+        "API_UNREACHABLE",
+        response.status || 404
+      );
+    }
 
     const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
 
@@ -215,7 +263,7 @@ export async function runCloudSimulation(
     }
     throw new CloudSimulatorError(
       err instanceof Error ? err.message : "Network error reaching simulation server.",
-      "NETWORK_ERROR",
+      "API_UNREACHABLE",
       0
     );
   } finally {
@@ -233,12 +281,20 @@ export async function runCloudBranchComparison(
   },
   signal?: AbortSignal
 ): Promise<BranchComparisonSynthesis> {
-  const response = await fetch("/api/compare", {
+  const response = await fetch(resolveApiEndpoint("/api/compare"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
     signal,
   });
+
+  if (!isJsonContentType(response)) {
+    throw new CloudSimulatorError(
+      "Cloud comparison backend (/api/compare) is unavailable on this static host.",
+      "API_UNREACHABLE",
+      response.status || 404
+    );
+  }
 
   const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (!response.ok || !data || typeof data.verdictSummary !== "string") {

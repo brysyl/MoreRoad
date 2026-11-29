@@ -8,6 +8,7 @@ import type {
 } from "../types/decision.ts";
 import {
   buildDeterministicBaseline,
+  CloudSimulatorError,
   runCloudSimulation,
 } from "./cloudSimulator.ts";
 import { sanitizeDecisionInputs } from "./piiSanitizer.ts";
@@ -311,19 +312,42 @@ export async function routeDecisionSimulation(
   }
 
   // Deterministic fallback to Cloud Gemini tier
-  const cloudRes = await runCloudSimulation(payload, input.signal);
-  return {
-    output: cloudRes.output,
-    executionMode: cloudRes.executionMode,
-    latencyMs: cloudRes.latencyMs,
-    modelNote: fallbackReason
-      ? `${cloudRes.modelNote} — Fallback from Nano`
-      : cloudRes.modelNote,
-    redactions: sanitized.redactions,
-    totalRedacted: sanitized.totalRedacted,
-    sanitizedScenario: sanitized.sanitizedScenario,
-    sanitizedHypothesis: sanitized.sanitizedHypothesis,
-    nanoStatus,
-    fallbackReason,
-  };
+  try {
+    const cloudRes = await runCloudSimulation(payload, input.signal);
+    return {
+      output: cloudRes.output,
+      executionMode: cloudRes.executionMode,
+      latencyMs: cloudRes.latencyMs,
+      modelNote: fallbackReason
+        ? `${cloudRes.modelNote} — Fallback from Nano`
+        : cloudRes.modelNote,
+      redactions: sanitized.redactions,
+      totalRedacted: sanitized.totalRedacted,
+      sanitizedScenario: sanitized.sanitizedScenario,
+      sanitizedHypothesis: sanitized.sanitizedHypothesis,
+      nanoStatus,
+      fallbackReason,
+    };
+  } catch (err) {
+    if (
+      input.routingPreference === "auto-hybrid" &&
+      err instanceof CloudSimulatorError &&
+      err.code === "API_UNREACHABLE"
+    ) {
+      const baseline = buildDeterministicBaseline(payload);
+      return {
+        output: baseline.output,
+        executionMode: baseline.executionMode,
+        latencyMs: baseline.latencyMs,
+        modelNote: `${baseline.modelNote} (Static Host)`,
+        redactions: sanitized.redactions,
+        totalRedacted: sanitized.totalRedacted,
+        sanitizedScenario: sanitized.sanitizedScenario,
+        sanitizedHypothesis: sanitized.sanitizedHypothesis,
+        nanoStatus,
+        fallbackReason: err.message,
+      };
+    }
+    throw err;
+  }
 }

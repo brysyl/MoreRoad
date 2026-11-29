@@ -53,6 +53,7 @@ export const CLOUD_GEMINI_ENV_VARS = {
   model: "GEMINI_CLOUD_MODEL",
   fallbackModelAlias: "GEMINI_MODEL",
   clientDisplayModel: "VITE_GEMINI_CLOUD_MODEL",
+  apiBaseUrl: "VITE_API_BASE_URL",
 } as const;
 
 export const DEFAULT_CLOUD_GEMINI_MODEL: SupportedCloudGeminiModel =
@@ -182,6 +183,7 @@ export function getInitialClientCloudStatus(): CloudGeminiStatus {
       status: "error",
       model: validation.rawModel,
       configuredVia: "VITE_GEMINI_CLOUD_MODEL",
+      errorCode: "INVALID_MODEL",
       sdkReady: false,
       reason: validation.error,
       checkedAt: null,

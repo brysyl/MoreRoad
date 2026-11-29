@@ -95,7 +95,9 @@ export function TelemetryBar({ onOpenPiiModal }: TelemetryBarProps) {
                     ? "text-cyan-400"
                     : telemetry.cloudStatus.status === "error"
                       ? "text-red-400"
-                      : "text-amber-400"
+                      : telemetry.cloudStatus.status === "offline"
+                        ? "text-zinc-300"
+                        : "text-amber-400"
               }`}
               title={telemetry.cloudStatus.reason}
             >
@@ -105,7 +107,9 @@ export function TelemetryBar({ onOpenPiiModal }: TelemetryBarProps) {
                   ? `verifying (${telemetry.cloudStatus.model})`
                   : telemetry.cloudStatus.status === "unconfigured"
                     ? "Set GEMINI_API_KEY"
-                    : `Invalid Model (${telemetry.cloudStatus.model})`}
+                    : telemetry.cloudStatus.status === "offline"
+                      ? "offline (Local Mode)"
+                      : `Config Error (${telemetry.cloudStatus.model})`}
             </span>
           </div>
 
