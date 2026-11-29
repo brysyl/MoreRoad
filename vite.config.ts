@@ -5,8 +5,8 @@ import path from "path";
 import { defineConfig, loadEnv } from "vite";
 
 export default defineConfig(({ mode }) => {
-  // Load strictly VITE_-prefixed public config for browser builds.
-  // Server secrets such as GEMINI_API_KEY are intentionally never exposed to client JS.
+  // Load strictly VITE_-prefixed public/client configuration for browser builds.
+  // Server-only GEMINI_API_KEY is intentionally never injected into client JS.
   const viteEnv = loadEnv(mode, process.cwd(), "VITE_");
   const viteApiBaseUrl = (
     viteEnv.VITE_API_BASE_URL ??
@@ -16,6 +16,11 @@ export default defineConfig(({ mode }) => {
   const viteCloudModel = (
     viteEnv.VITE_GEMINI_CLOUD_MODEL ??
     process.env.VITE_GEMINI_CLOUD_MODEL ??
+    ""
+  ).trim();
+  const viteGeminiApiKey = (
+    viteEnv.VITE_GEMINI_API_KEY ??
+    process.env.VITE_GEMINI_API_KEY ??
     ""
   ).trim();
 
@@ -45,6 +50,7 @@ export default defineConfig(({ mode }) => {
     define: {
       "import.meta.env.VITE_API_BASE_URL": JSON.stringify(viteApiBaseUrl),
       "import.meta.env.VITE_GEMINI_CLOUD_MODEL": JSON.stringify(viteCloudModel),
+      "import.meta.env.VITE_GEMINI_API_KEY": JSON.stringify(viteGeminiApiKey),
     },
     resolve: {
       alias: {

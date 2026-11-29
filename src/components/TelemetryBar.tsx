@@ -102,7 +102,7 @@ export function TelemetryBar({ onOpenPiiModal }: TelemetryBarProps) {
               title={telemetry.cloudStatus.reason}
             >
               {telemetry.cloudStatus.supported
-                ? `active (${telemetry.cloudStatus.model}${telemetry.cloudStatus.endpointMode === "remote-api" ? " · remote" : ""})`
+                ? `active (${telemetry.cloudStatus.model}${telemetry.cloudStatus.endpointMode === "remote-api" ? " · remote" : telemetry.cloudStatus.endpointMode === "direct-client" ? " · direct" : ""})`
                 : telemetry.cloudStatus.status === "checking"
                   ? `verifying (${telemetry.cloudStatus.model})`
                   : telemetry.cloudStatus.status === "unconfigured"

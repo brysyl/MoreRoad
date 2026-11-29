@@ -3,6 +3,9 @@ import {
   getCloudGeminiModelDisplayName,
   getInitialClientCloudStatus,
   resolveClientApiBaseUrl,
+  resolveClientCloudModel,
+  resolveClientGeminiApiKey,
+  type SupportedCloudGeminiModel,
 } from "../config/cloudModels.ts";
 import type {
   BranchComparisonSynthesis,
@@ -33,6 +36,8 @@ export class CloudSimulatorError extends Error {
   }
 }
 
+let preferDirectClientOverApi = false;
+
 function isValidOutputShape(data: unknown): data is BranchSimulationOutput {
   if (!data || typeof data !== "object") return false;
   const obj = data as Record<string, unknown>;
@@ -48,7 +53,131 @@ function isValidOutputShape(data: unknown): data is BranchSimulationOutput {
   );
 }
 
-function resolveApiEndpoint(path: "/api/health" | "/api/simulate" | "/api/compare"): string {
+function normalizeRiskLevel(value: unknown): RiskLevel {
+  if (
+    value === "low" ||
+    value === "moderate" ||
+    value === "high" ||
+    value === "critical"
+  ) {
+    return value;
+  }
+  return "moderate";
+}
+
+function clampInt(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  const num =
+    typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+function validateAndNormalizeSimulation(raw: unknown): BranchSimulationOutput {
+  if (!raw || typeof raw !== "object") {
+    throw new CloudSimulatorError(
+      "Model returned non-object simulation JSON.",
+      "MALFORMED_RESPONSE",
+      502
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+
+  if (typeof obj.summary !== "string" || obj.summary.trim().length < 5) {
+    throw new CloudSimulatorError(
+      "Model output missing valid branch summary.",
+      "MALFORMED_RESPONSE",
+      502
+    );
+  }
+
+  const rawTradeOffs = Array.isArray(obj.tradeOffs) ? obj.tradeOffs : [];
+  const tradeOffs = rawTradeOffs
+    .filter((item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === "object")
+    )
+    .slice(0, 6)
+    .map((item) => ({
+      dimension:
+        typeof item.dimension === "string" && item.dimension.trim()
+          ? item.dimension.trim()
+          : "Execution",
+      upside:
+        typeof item.upside === "string" && item.upside.trim()
+          ? item.upside.trim()
+          : "Advances primary objective",
+      downside:
+        typeof item.downside === "string" && item.downside.trim()
+          ? item.downside.trim()
+          : "Requires coordination overhead",
+      weight: clampInt(item.weight, 1, 10, 5),
+    }));
+
+  const rawCheckpoints = Array.isArray(obj.checkpoints) ? obj.checkpoints : [];
+  const checkpoints = rawCheckpoints
+    .filter((item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === "object")
+    )
+    .slice(0, 6)
+    .map((item, index) => ({
+      phase:
+        typeof item.phase === "string" && item.phase.trim()
+          ? item.phase.trim()
+          : `Phase ${index + 1}`,
+      dayOffset: clampInt(item.dayOffset, 1, 3650, (index + 1) * 14),
+      milestone:
+        typeof item.milestone === "string" && item.milestone.trim()
+          ? item.milestone.trim()
+          : "Verification gate",
+      successSignal:
+        typeof item.successSignal === "string" && item.successSignal.trim()
+          ? item.successSignal.trim()
+          : "Metrics meet target baseline",
+      failureTrigger:
+        typeof item.failureTrigger === "string" && item.failureTrigger.trim()
+          ? item.failureTrigger.trim()
+          : "Budget or latency exceeds threshold",
+    }))
+    .sort((a, b) => a.dayOffset - b.dayOffset);
+
+  return {
+    summary: obj.summary.trim(),
+    estimatedCostUsd: Math.max(
+      0,
+      typeof obj.estimatedCostUsd === "number" &&
+        Number.isFinite(obj.estimatedCostUsd)
+        ? Math.round(obj.estimatedCostUsd)
+        : 0
+    ),
+    estimatedDays: clampInt(obj.estimatedDays, 1, 3650, 30),
+    confidenceScore: clampInt(obj.confidenceScore, 5, 99, 68),
+    reversibilityScore: clampInt(obj.reversibilityScore, 0, 100, 55),
+    riskLevel: normalizeRiskLevel(obj.riskLevel),
+    rollbackCostNote:
+      typeof obj.rollbackCostNote === "string" && obj.rollbackCostNote.trim()
+        ? obj.rollbackCostNote.trim()
+        : "Revert requires draining staged resources and restoring prior configuration.",
+    tradeOffs:
+      tradeOffs.length > 0
+        ? tradeOffs
+        : [
+            {
+              dimension: "Delivery Speed",
+              upside: "Structured staged rollout",
+              downside: "Parallel verification overhead",
+              weight: 7,
+            },
+          ],
+    checkpoints,
+  };
+}
+
+function resolveApiEndpoint(
+  path: "/api/health" | "/api/simulate" | "/api/compare"
+): string {
   const apiConfig = resolveClientApiBaseUrl();
   if (apiConfig.error) {
     throw new CloudSimulatorError(apiConfig.error, "INVALID_API_URL", 400);
@@ -61,16 +190,371 @@ function isJsonContentType(response: Response): boolean {
   return contentType.includes("application/json");
 }
 
+function mapDirectClientError(err: unknown): CloudSimulatorError {
+  if (err instanceof CloudSimulatorError) {
+    return err;
+  }
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return new CloudSimulatorError(
+      "Direct Cloud Gemini simulation was aborted or timed out.",
+      "TIMEOUT",
+      408
+    );
+  }
+  const message =
+    err instanceof Error ? err.message : "Unknown direct Gemini API failure.";
+  if (message.includes("API_KEY_INVALID") || message.includes("400")) {
+    return new CloudSimulatorError(
+      "VITE_GEMINI_API_KEY appears invalid. Verify your browser API key configuration.",
+      "API_KEY_INVALID",
+      400
+    );
+  }
+  if (message.includes("PERMISSION_DENIED") || message.includes("403")) {
+    return new CloudSimulatorError(
+      "Gemini API permission denied for VITE_GEMINI_API_KEY (check HTTP referrer restrictions).",
+      "PERMISSION_DENIED",
+      403
+    );
+  }
+  if (message.includes("RESOURCE_EXHAUSTED") || message.includes("429")) {
+    return new CloudSimulatorError(
+      "Gemini API rate or quota limit reached. Falling back to deterministic local engine.",
+      "RESOURCE_EXHAUSTED",
+      429
+    );
+  }
+  if (message.includes("NOT_FOUND") || message.includes("404")) {
+    return new CloudSimulatorError(
+      `Configured VITE_GEMINI_CLOUD_MODEL returned 404 NOT_FOUND: ${message}`,
+      "UNSUPPORTED_MODEL",
+      404
+    );
+  }
+  return new CloudSimulatorError(message, "UPSTREAM_GEMINI_ERROR", 502);
+}
+
+function resolveDirectModelOrThrow(): SupportedCloudGeminiModel {
+  const validation = resolveClientCloudModel();
+  if (!validation.valid) {
+    throw new CloudSimulatorError(validation.error, "UNSUPPORTED_MODEL", 400);
+  }
+  return validation.model;
+}
+
+async function runDirectBrowserSimulation(
+  payload: SimulationRequestPayload,
+  apiKey: string,
+  signal?: AbortSignal
+): Promise<CloudSimulationResult> {
+  const startedAt = performance.now();
+  const model = resolveDirectModelOrThrow();
+
+  try {
+    const { GoogleGenAI, Type } = await import("@google/genai");
+    const ai = new GoogleGenAI({ apiKey });
+
+    const simulationSchema = {
+      type: Type.OBJECT,
+      properties: {
+        summary: {
+          type: Type.STRING,
+          description:
+            "Concise executive engineering assessment of this decision branch trajectory (2-3 sentences).",
+        },
+        estimatedCostUsd: {
+          type: Type.NUMBER,
+          description:
+            "Realistic estimated implementation and transition cost in USD.",
+        },
+        estimatedDays: {
+          type: Type.INTEGER,
+          description:
+            "Realistic calendar days required to reach operational commitment.",
+        },
+        confidenceScore: {
+          type: Type.INTEGER,
+          description: "Calibrated confidence score from 0 to 100.",
+        },
+        reversibilityScore: {
+          type: Type.INTEGER,
+          description:
+            "How easily this path can be rolled back after execution begins (0 = irreversible, 100 = instant rollback).",
+        },
+        riskLevel: {
+          type: Type.STRING,
+          description: 'Exactly one of: "low", "moderate", "high", "critical".',
+        },
+        rollbackCostNote: {
+          type: Type.STRING,
+          description:
+            "Specific blast radius and cost to revert if checkpoints fail.",
+        },
+        tradeOffs: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              dimension: { type: Type.STRING },
+              upside: { type: Type.STRING },
+              downside: { type: Type.STRING },
+              weight: { type: Type.INTEGER },
+            },
+            required: ["dimension", "upside", "downside", "weight"],
+          },
+        },
+        checkpoints: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              phase: { type: Type.STRING },
+              dayOffset: { type: Type.INTEGER },
+              milestone: { type: Type.STRING },
+              successSignal: { type: Type.STRING },
+              failureTrigger: { type: Type.STRING },
+            },
+            required: [
+              "phase",
+              "dayOffset",
+              "milestone",
+              "successSignal",
+              "failureTrigger",
+            ],
+          },
+        },
+      },
+      required: [
+        "summary",
+        "estimatedCostUsd",
+        "estimatedDays",
+        "confidenceScore",
+        "reversibilityScore",
+        "riskLevel",
+        "rollbackCostNote",
+        "tradeOffs",
+        "checkpoints",
+      ],
+    };
+
+    const prompt = [
+      `Decision Title: ${payload.rootTitle}`,
+      `Sanitized Scenario Context:\n${payload.sanitizedScenario}`,
+      `Parent Branch Baseline:\n${payload.sanitizedParentSummary}`,
+      `Proposed Branch Name: ${payload.branchName}`,
+      `Branch Hypothesis to Simulate:\n${payload.sanitizedHypothesis}`,
+      `Constraints:`,
+      `- Time Horizon Cap: ${payload.constraints.timeHorizonDays} days`,
+      `- Budget Cap: $${payload.constraints.budgetCapUsd}`,
+      `- Risk Tolerance: ${payload.constraints.riskTolerance}`,
+      `- Non-Negotiables: ${payload.constraints.nonNegotiables.join("; ") || "None specified"}`,
+      `Simulate this branch pre-commitment. Be candid about realistic cost, days, reversibility, 3-4 trade-offs, and 3-4 concrete checkpoints with explicit failure triggers. Preserve any [REDACTED_*] tokens verbatim if referenced.`,
+    ].join("\n\n");
+
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        systemInstruction:
+          "You are MoreRoad's Pre-Commitment Reality Router. Output rigorous, realistic systems-architecture and strategic decision simulations in strict JSON. Never invent fake precision; calibrate cost, days, and reversibility realistically against the scenario.",
+        responseMimeType: "application/json",
+        responseSchema: simulationSchema,
+        abortSignal: signal,
+      },
+    });
+
+    const rawText = (response.text ?? "").trim();
+    if (!rawText) {
+      throw new CloudSimulatorError(
+        "Direct Gemini returned an empty simulation payload.",
+        "EMPTY_MODEL_OUTPUT",
+        502
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new CloudSimulatorError(
+        "Failed to parse structured JSON from direct Gemini simulation response.",
+        "MALFORMED_RESPONSE",
+        502
+      );
+    }
+
+    const output = validateAndNormalizeSimulation(parsed);
+    const latencyMs = Math.round(performance.now() - startedAt);
+    return {
+      output,
+      executionMode: "cloud-gemini",
+      latencyMs,
+      modelNote: `Cloud Gemini (${model} · Direct Client)`,
+    };
+  } catch (err) {
+    throw mapDirectClientError(err);
+  }
+}
+
+async function runDirectBrowserComparison(
+  params: {
+    rootTitle: string;
+    sanitizedScenario: string;
+    branchA: DecisionBranch;
+    branchB: DecisionBranch;
+  },
+  apiKey: string,
+  signal?: AbortSignal
+): Promise<BranchComparisonSynthesis> {
+  const startedAt = performance.now();
+  const model = resolveDirectModelOrThrow();
+
+  const summarize = (b: DecisionBranch) =>
+    [
+      `Branch ID: ${b.id} (${b.name})`,
+      `Hypothesis: ${b.hypothesis}`,
+      `Cost: $${b.estimatedCostUsd}, Days: ${b.estimatedDays}d, Confidence: ${b.confidenceScore}%, Reversibility: ${b.reversibilityScore}/100, Risk: ${b.riskLevel}`,
+      `Hard Violations: ${b.violations.filter((v) => v.severity === "hard").length}`,
+      `Summary: ${b.summary}`,
+    ].join("\n");
+
+  try {
+    const { GoogleGenAI, Type } = await import("@google/genai");
+    const ai = new GoogleGenAI({ apiKey });
+
+    const compareSchema = {
+      type: Type.OBJECT,
+      properties: {
+        winnerBranchId: { type: Type.STRING },
+        verdictSummary: { type: Type.STRING },
+        keyDifferentiators: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+        recommendedNextAction: { type: Type.STRING },
+      },
+      required: [
+        "winnerBranchId",
+        "verdictSummary",
+        "keyDifferentiators",
+        "recommendedNextAction",
+      ],
+    };
+
+    const prompt = [
+      `Decision Title: ${params.rootTitle}`,
+      `Scenario: ${params.sanitizedScenario}`,
+      `--- BRANCH A ---\n${summarize(params.branchA)}`,
+      `--- BRANCH B ---\n${summarize(params.branchB)}`,
+      `Compare Branch A vs Branch B strictly on trade-offs, reversibility, constraint compliance, and execution risk. Choose the stronger branchId ("${params.branchA.id}" or "${params.branchB.id}").`,
+    ].join("\n\n");
+
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        systemInstruction:
+          "You are a Principal Systems Architect comparing two pre-commitment decision branches. Output strict JSON matching the schema.",
+        responseMimeType: "application/json",
+        responseSchema: compareSchema,
+        abortSignal: signal,
+      },
+    });
+
+    const rawText = (response.text ?? "").trim();
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    const latencyMs = Math.round(performance.now() - startedAt);
+
+    const winnerBranchId =
+      parsed.winnerBranchId === params.branchA.id ||
+      parsed.winnerBranchId === params.branchB.id
+        ? parsed.winnerBranchId
+        : params.branchA.id;
+
+    return {
+      winnerBranchId,
+      verdictSummary:
+        typeof parsed.verdictSummary === "string"
+          ? parsed.verdictSummary
+          : "Comparison synthesis completed.",
+      keyDifferentiators: Array.isArray(parsed.keyDifferentiators)
+        ? parsed.keyDifferentiators.filter(
+            (x): x is string => typeof x === "string"
+          )
+        : [],
+      recommendedNextAction:
+        typeof parsed.recommendedNextAction === "string"
+          ? parsed.recommendedNextAction
+          : "Validate primary checkpoint before merging.",
+      executionMode: "cloud-gemini",
+      latencyMs,
+      modelName: model,
+    };
+  } catch (err) {
+    throw mapDirectClientError(err);
+  }
+}
+
+function buildDirectClientActiveStatus(checkedAt: string): CloudGeminiStatus {
+  const modelValidation = resolveClientCloudModel();
+  if (!modelValidation.valid) {
+    return {
+      supported: false,
+      status: "error",
+      model: modelValidation.rawModel,
+      configuredVia: "VITE_GEMINI_CLOUD_MODEL",
+      endpointMode: "direct-client",
+      errorCode: "INVALID_MODEL",
+      sdkReady: false,
+      reason: modelValidation.error,
+      checkedAt,
+    };
+  }
+
+  return {
+    supported: true,
+    status: "active",
+    model: modelValidation.model,
+    modelDisplayName: modelValidation.displayName,
+    configuredVia:
+      modelValidation.source === "env" ? "VITE_GEMINI_CLOUD_MODEL" : "default",
+    endpointMode: "direct-client",
+    sdkReady: true,
+    reason: `Cloud Gemini active directly via browser SDK using ${modelValidation.displayName} (${modelValidation.model}).`,
+    checkedAt,
+  };
+}
+
 export async function detectCloudGeminiReadiness(
   signal?: AbortSignal
 ): Promise<CloudGeminiStatus> {
   const checkedAt = new Date().toISOString();
   const initialClientStatus = getInitialClientCloudStatus();
   const apiConfig = resolveClientApiBaseUrl();
+  const directApiKey = resolveClientGeminiApiKey();
 
   if (initialClientStatus.status === "error") {
     return {
       ...initialClientStatus,
+      checkedAt,
+    };
+  }
+
+  if (apiConfig.error) {
+    if (directApiKey) {
+      preferDirectClientOverApi = true;
+      return buildDirectClientActiveStatus(checkedAt);
+    }
+    return {
+      supported: false,
+      status: "error",
+      model: initialClientStatus.model,
+      modelDisplayName: initialClientStatus.modelDisplayName,
+      configuredVia: initialClientStatus.configuredVia,
+      endpointMode: "remote-api",
+      errorCode: "API_UNREACHABLE",
+      sdkReady: false,
+      reason: apiConfig.error,
       checkedAt,
     };
   }
@@ -90,9 +574,16 @@ export async function detectCloudGeminiReadiness(
         } | null)
       : null;
 
-    // Static hosting (e.g. Firebase Hosting moreroad.web.app) without VITE_API_BASE_URL
-    // rewrites unknown /api/* paths to index.html (200 text/html) or returns 404.
+    // Static hosting (e.g. Firebase Hosting moreroad.web.app) without a running Express
+    // backend rewrites /api/* to index.html (200 text/html) or returns 404.
+    // When VITE_GEMINI_API_KEY is available, activate direct browser Gemini calls.
     if (!response.ok || !data || data.ok !== true) {
+      if (directApiKey) {
+        preferDirectClientOverApi = true;
+        return buildDirectClientActiveStatus(checkedAt);
+      }
+
+      preferDirectClientOverApi = false;
       const hasRemote = apiConfig.endpointMode === "remote-api";
       return {
         supported: false,
@@ -105,8 +596,8 @@ export async function detectCloudGeminiReadiness(
         errorCode: "API_UNREACHABLE",
         sdkReady: false,
         reason: hasRemote
-          ? `Remote Cloud API (${apiConfig.endpointOrigin}) returned HTTP ${response.status} or non-JSON response. Deterministic local guardrails remain active.`
-          : "Cloud simulation API (/api/health) is not mounted on this static host. Deterministic local guardrails remain active; set VITE_API_BASE_URL to connect a remote Express Cloud Gemini backend.",
+          ? `Remote Cloud API (${apiConfig.endpointOrigin}) returned HTTP ${response.status} or non-JSON response and no VITE_GEMINI_API_KEY is configured. Deterministic local guardrails remain active.`
+          : "Static host detected without /api server or VITE_GEMINI_API_KEY. Set VITE_GEMINI_API_KEY (or VITE_API_BASE_URL) for Cloud Gemini, or continue with Deterministic Local Engine.",
         checkedAt,
       };
     }
@@ -122,6 +613,12 @@ export async function detectCloudGeminiReadiness(
           ? cg.status
           : "error";
 
+      if (normalizedStatus === "unconfigured" && directApiKey) {
+        preferDirectClientOverApi = true;
+        return buildDirectClientActiveStatus(checkedAt);
+      }
+
+      preferDirectClientOverApi = false;
       return {
         supported: Boolean(cg.supported && cg.sdkReady),
         status: normalizedStatus,
@@ -145,6 +642,12 @@ export async function detectCloudGeminiReadiness(
       };
     }
 
+    if (!data.cloudGeminiConfigured && directApiKey) {
+      preferDirectClientOverApi = true;
+      return buildDirectClientActiveStatus(checkedAt);
+    }
+
+    preferDirectClientOverApi = false;
     return {
       supported: Boolean(data.cloudGeminiConfigured),
       status: data.cloudGeminiConfigured ? "active" : "unconfigured",
@@ -163,6 +666,12 @@ export async function detectCloudGeminiReadiness(
       checkedAt,
     };
   } catch (err) {
+    if (directApiKey) {
+      preferDirectClientOverApi = true;
+      return buildDirectClientActiveStatus(checkedAt);
+    }
+
+    preferDirectClientOverApi = false;
     const hasRemote = apiConfig.endpointMode === "remote-api";
     return {
       supported: false,
@@ -187,6 +696,12 @@ export async function runCloudSimulation(
   payload: SimulationRequestPayload,
   signal?: AbortSignal
 ): Promise<CloudSimulationResult> {
+  const directApiKey = resolveClientGeminiApiKey();
+
+  if (preferDirectClientOverApi && directApiKey) {
+    return runDirectBrowserSimulation(payload, directApiKey, signal);
+  }
+
   const startedAt = performance.now();
   const timeoutController = new AbortController();
   const timeoutId = window.setTimeout(() => timeoutController.abort(), 30000);
@@ -202,7 +717,11 @@ export async function runCloudSimulation(
       signal: timeoutController.signal,
     });
 
-    if (!isJsonContentType(response)) {
+    if (!isJsonContentType(response) || response.status === 404) {
+      if (directApiKey) {
+        preferDirectClientOverApi = true;
+        return await runDirectBrowserSimulation(payload, directApiKey, signal);
+      }
       throw new CloudSimulatorError(
         "Cloud simulation backend (/api/simulate) is unavailable on this static host.",
         "API_UNREACHABLE",
@@ -210,7 +729,10 @@ export async function runCloudSimulation(
       );
     }
 
-    const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    const data = (await response.json().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
 
     if (!response.ok) {
       const errMessage =
@@ -218,6 +740,13 @@ export async function runCloudSimulation(
           ? data.error
           : `Cloud Gemini request failed with status ${response.status}.`;
       const errCode = typeof data?.code === "string" ? data.code : "HTTP_ERROR";
+      if (
+        directApiKey &&
+        (errCode === "MISSING_API_KEY" || response.status >= 502)
+      ) {
+        preferDirectClientOverApi = true;
+        return await runDirectBrowserSimulation(payload, directApiKey, signal);
+      }
       throw new CloudSimulatorError(errMessage, errCode, response.status);
     }
 
@@ -268,8 +797,14 @@ export async function runCloudSimulation(
         408
       );
     }
+    if (directApiKey && !signal?.aborted) {
+      preferDirectClientOverApi = true;
+      return runDirectBrowserSimulation(payload, directApiKey, signal);
+    }
     throw new CloudSimulatorError(
-      err instanceof Error ? err.message : "Network error reaching simulation server.",
+      err instanceof Error
+        ? err.message
+        : "Network error reaching simulation server.",
       "API_UNREACHABLE",
       0
     );
@@ -288,38 +823,63 @@ export async function runCloudBranchComparison(
   },
   signal?: AbortSignal
 ): Promise<BranchComparisonSynthesis> {
-  const response = await fetch(resolveApiEndpoint("/api/compare"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-    signal,
-  });
+  const directApiKey = resolveClientGeminiApiKey();
 
-  if (!isJsonContentType(response)) {
-    throw new CloudSimulatorError(
-      "Cloud comparison backend (/api/compare) is unavailable on this static host.",
-      "API_UNREACHABLE",
-      response.status || 404
-    );
+  if (preferDirectClientOverApi && directApiKey) {
+    return runDirectBrowserComparison(params, directApiKey, signal);
   }
 
-  const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!response.ok || !data || typeof data.verdictSummary !== "string") {
-    throw new CloudSimulatorError(
-      typeof data?.error === "string"
-        ? data.error
-        : `Comparison endpoint failed with status ${response.status}.`,
-      typeof data?.code === "string" ? data.code : "COMPARE_ERROR",
-      response.status
-    );
-  }
+  try {
+    const response = await fetch(resolveApiEndpoint("/api/compare"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal,
+    });
 
-  return data as unknown as BranchComparisonSynthesis;
+    if (!isJsonContentType(response) || response.status === 404) {
+      if (directApiKey) {
+        preferDirectClientOverApi = true;
+        return await runDirectBrowserComparison(params, directApiKey, signal);
+      }
+      throw new CloudSimulatorError(
+        "Cloud comparison backend (/api/compare) is unavailable on this static host.",
+        "API_UNREACHABLE",
+        response.status || 404
+      );
+    }
+
+    const data = (await response.json().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
+    if (!response.ok || !data || typeof data.verdictSummary !== "string") {
+      throw new CloudSimulatorError(
+        typeof data?.error === "string"
+          ? data.error
+          : `Comparison endpoint failed with status ${response.status}.`,
+        typeof data?.code === "string" ? data.code : "COMPARE_ERROR",
+        response.status
+      );
+    }
+
+    return data as unknown as BranchComparisonSynthesis;
+  } catch (err) {
+    if (
+      directApiKey &&
+      !signal?.aborted &&
+      !(err instanceof CloudSimulatorError && err.statusCode === 400)
+    ) {
+      preferDirectClientOverApi = true;
+      return runDirectBrowserComparison(params, directApiKey, signal);
+    }
+    throw err;
+  }
 }
 
 /**
- * Deterministic baseline projector used strictly when the user selects
- * Deterministic Offline mode or explicitly triggers offline baseline fallback.
+ * Deterministic baseline projector used when the user selects Deterministic Offline
+ * mode or as graceful fallback when no API key/server is available or a request fails.
  */
 export function buildDeterministicBaseline(
   payload: SimulationRequestPayload
@@ -412,7 +972,8 @@ export function buildDeterministicBaseline(
         dayOffset: midDay,
         milestone: "Execute bounded production slice and audit telemetry",
         successSignal: "Primary KPIs hold steady within non-negotiable guardrails",
-        failureTrigger: "Error budget burn > 2x baseline or stakeholder escalation",
+        failureTrigger:
+          "Error budget burn > 2x baseline or stakeholder escalation",
       },
       {
         phase: "03. Commitment Gate",

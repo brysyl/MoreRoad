@@ -152,7 +152,7 @@ export interface CloudGeminiStatus {
   model: string;
   modelDisplayName?: string;
   configuredVia?: "GEMINI_CLOUD_MODEL" | "GEMINI_MODEL" | "VITE_GEMINI_CLOUD_MODEL" | "default";
-  endpointMode?: "same-origin" | "remote-api" | "static-local";
+  endpointMode?: "same-origin" | "remote-api" | "direct-client" | "static-local";
   endpointOrigin?: string;
   errorCode?: "INVALID_MODEL" | "MISSING_API_KEY" | "API_UNREACHABLE" | "SDK_ERROR";
   sdkReady: boolean;

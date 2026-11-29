@@ -284,6 +284,12 @@ export function HeroBranchPreview({
     }
 
     if (cloudStatus.supported && cloudStatus.status === "active") {
+      const transportTag =
+        cloudStatus.endpointMode === "remote-api"
+          ? " · Remote API"
+          : cloudStatus.endpointMode === "direct-client"
+            ? " · Direct Client"
+            : "";
       return (
         <>
           <Cloud className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
@@ -291,7 +297,7 @@ export function HeroBranchPreview({
             Runtime:{" "}
             <span className="text-emerald-400">
               Cloud Gemini Fallback (active · {cloudStatus.modelDisplayName ?? "Gemini 4"} · {cloudStatus.model}
-              {cloudStatus.endpointMode === "remote-api" ? " · Remote API" : ""})
+              {transportTag})
             </span>
           </span>
         </>
@@ -322,7 +328,7 @@ export function HeroBranchPreview({
           <span className="text-zinc-300">
             Runtime:{" "}
             <span className="text-amber-400">
-              Cloud Gemini Fallback (Set GEMINI_API_KEY on Server)
+              Cloud Gemini Fallback (Set GEMINI_API_KEY or VITE_GEMINI_API_KEY)
             </span>
           </span>
         </>
@@ -337,8 +343,8 @@ export function HeroBranchPreview({
             Runtime:{" "}
             <span className="text-cyan-400">
               {cloudStatus.endpointMode === "remote-api"
-                ? "Deterministic Local Engine (Remote API unreachable)"
-                : "Deterministic Local Engine (Static Host · Cloud API offline)"}
+                ? "Deterministic Local Engine (Remote API unreachable · Local Mode)"
+                : "Deterministic Local Engine (Offline · Set VITE_GEMINI_API_KEY for Cloud)"}
             </span>
           </span>
         </>

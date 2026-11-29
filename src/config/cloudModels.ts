@@ -2,10 +2,12 @@ import type { CloudGeminiStatus } from "../types/decision.ts";
 
 export const SUPPORTED_CLOUD_GEMINI_MODELS = [
   "gemini-4-hydrogen",
-  "gemini-3.1-flash-lite",
   "gemini-4-neon",
   "gemini-4-carbon",
   "gemini-4-argon",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
 ] as const;
 
 export type SupportedCloudGeminiModel =
@@ -26,11 +28,6 @@ export const CLOUD_GEMINI_MODEL_SPECS: Record<
     displayName: "Gemini 4 Hydrogen",
     tier: "flash",
   },
-  "gemini-3.1-flash-lite": {
-    id: "gemini-3.1-flash-lite",
-    displayName: "Gemini 3.1 Flash Lite",
-    tier: "lite",
-  },
   "gemini-4-neon": {
     id: "gemini-4-neon",
     displayName: "Gemini 4 Neon",
@@ -46,12 +43,28 @@ export const CLOUD_GEMINI_MODEL_SPECS: Record<
     displayName: "Gemini 4 Argon",
     tier: "argon",
   },
+  "gemini-3.8-flash": {
+    id: "gemini-3.8-flash",
+    displayName: "Gemini 3.8 Flash",
+    tier: "flash",
+  },
+  "gemini-3.5-flash-lite": {
+    id: "gemini-3.5-flash-lite",
+    displayName: "Gemini 3.5 Flash Lite",
+    tier: "lite",
+  },
+  "gemini-3.1-flash-lite": {
+    id: "gemini-3.1-flash-lite",
+    displayName: "Gemini 3.1 Flash Lite",
+    tier: "lite",
+  },
 };
 
 export const CLOUD_GEMINI_ENV_VARS = {
   apiKey: "GEMINI_API_KEY",
   model: "GEMINI_CLOUD_MODEL",
   fallbackModelAlias: "GEMINI_MODEL",
+  clientApiKey: "VITE_GEMINI_API_KEY",
   clientDisplayModel: "VITE_GEMINI_CLOUD_MODEL",
   apiBaseUrl: "VITE_API_BASE_URL",
 } as const;
@@ -60,7 +73,7 @@ export const DEFAULT_CLOUD_GEMINI_MODEL: SupportedCloudGeminiModel =
   "gemini-4-hydrogen";
 
 export const FAST_CLOUD_GEMINI_MODEL: SupportedCloudGeminiModel =
-  "gemini-3.1-flash-lite";
+  "gemini-3.5-flash-lite";
 
 export function isSupportedCloudGeminiModel(
   modelId: string
@@ -76,15 +89,17 @@ const CLOUD_GEMINI_ALIAS_MAP: Record<string, SupportedCloudGeminiModel> = {
   "gemini-flash": "gemini-4-hydrogen",
   "gemini-hydrogen": "gemini-4-hydrogen",
   "gemini-4-hydrogen": "gemini-4-hydrogen",
-  "gemini-lite": "gemini-3.1-flash-lite",
-  "flash-lite": "gemini-3.1-flash-lite",
-  "gemini-3.1-flash-lite": "gemini-3.1-flash-lite",
   "gemini-neon": "gemini-4-neon",
   "gemini-4-neon": "gemini-4-neon",
   "gemini-carbon": "gemini-4-carbon",
   "gemini-4-carbon": "gemini-4-carbon",
   "gemini-argon": "gemini-4-argon",
   "gemini-4-argon": "gemini-4-argon",
+  "gemini-3.8-flash": "gemini-3.8-flash",
+  "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
+  "gemini-lite": "gemini-3.1-flash-lite",
+  "flash-lite": "gemini-3.1-flash-lite",
+  "gemini-3.1-flash-lite": "gemini-3.1-flash-lite",
 };
 
 /**
@@ -160,12 +175,30 @@ export function getCloudGeminiModelDisplayName(modelId: string): string {
 }
 
 function readClientViteEnv(
-  key: "VITE_GEMINI_CLOUD_MODEL" | "VITE_API_BASE_URL"
+  key: "VITE_GEMINI_CLOUD_MODEL" | "VITE_API_BASE_URL" | "VITE_GEMINI_API_KEY"
 ): string | undefined {
   if (key === "VITE_API_BASE_URL") {
     return import.meta.env ? import.meta.env.VITE_API_BASE_URL : undefined;
   }
+  if (key === "VITE_GEMINI_API_KEY") {
+    return import.meta.env ? import.meta.env.VITE_GEMINI_API_KEY : undefined;
+  }
   return import.meta.env ? import.meta.env.VITE_GEMINI_CLOUD_MODEL : undefined;
+}
+
+export function resolveClientGeminiApiKey(): string | null {
+  const raw = readClientViteEnv("VITE_GEMINI_API_KEY")?.trim() ?? "";
+  if (!raw || raw === "MY_GEMINI_API_KEY") {
+    return null;
+  }
+  return raw;
+}
+
+export function resolveClientCloudModel(): CloudGeminiModelValidationResult {
+  return validateCloudGeminiModel(
+    readClientViteEnv("VITE_GEMINI_CLOUD_MODEL"),
+    CLOUD_GEMINI_ENV_VARS.clientDisplayModel
+  );
 }
 
 export interface ClientApiBaseUrlResult {
@@ -212,13 +245,10 @@ export function resolveClientApiBaseUrl(): ClientApiBaseUrlResult {
 
 export function getInitialClientCloudStatus(): CloudGeminiStatus {
   const apiConfig = resolveClientApiBaseUrl();
-  const viteModel = readClientViteEnv("VITE_GEMINI_CLOUD_MODEL");
-  const validation = validateCloudGeminiModel(
-    viteModel,
-    CLOUD_GEMINI_ENV_VARS.clientDisplayModel
-  );
+  const validation = resolveClientCloudModel();
+  const hasDirectKey = Boolean(resolveClientGeminiApiKey());
 
-  if (apiConfig.error) {
+  if (apiConfig.error && !hasDirectKey) {
     return {
       supported: false,
       status: "error",
@@ -263,7 +293,9 @@ export function getInitialClientCloudStatus(): CloudGeminiStatus {
     sdkReady: false,
     reason: apiConfig.endpointOrigin
       ? `Verifying remote Cloud Gemini API (${apiConfig.endpointOrigin}) for ${validation.displayName}...`
-      : `Verifying server ${CLOUD_GEMINI_ENV_VARS.apiKey} and ${CLOUD_GEMINI_ENV_VARS.model} (${validation.displayName})...`,
+      : hasDirectKey
+        ? `Verifying Cloud Gemini availability (${validation.displayName})...`
+        : `Verifying server ${CLOUD_GEMINI_ENV_VARS.apiKey} and ${CLOUD_GEMINI_ENV_VARS.model} (${validation.displayName})...`,
     checkedAt: null,
   };
 }

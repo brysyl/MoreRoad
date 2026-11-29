@@ -331,21 +331,23 @@ export async function routeDecisionSimulation(
   } catch (err) {
     if (
       input.routingPreference === "auto-hybrid" &&
-      err instanceof CloudSimulatorError &&
-      err.code === "API_UNREACHABLE"
+      !input.signal?.aborted &&
+      !(err instanceof CloudSimulatorError && err.code === "USER_ABORTED")
     ) {
       const baseline = buildDeterministicBaseline(payload);
+      const errMessage =
+        err instanceof Error ? err.message : "Cloud simulation unavailable";
       return {
         output: baseline.output,
         executionMode: baseline.executionMode,
         latencyMs: baseline.latencyMs,
-        modelNote: `${baseline.modelNote} (Static Host)`,
+        modelNote: `${baseline.modelNote} (Local Fallback)`,
         redactions: sanitized.redactions,
         totalRedacted: sanitized.totalRedacted,
         sanitizedScenario: sanitized.sanitizedScenario,
         sanitizedHypothesis: sanitized.sanitizedHypothesis,
         nanoStatus,
-        fallbackReason: err.message,
+        fallbackReason: errMessage,
       };
     }
     throw err;
