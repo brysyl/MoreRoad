@@ -146,6 +146,17 @@ export interface LocalNanoStatus {
   reason: string;
 }
 
+export interface CloudGeminiStatus {
+  supported: boolean;
+  status: "active" | "checking" | "unconfigured" | "error";
+  model: string;
+  modelDisplayName?: string;
+  configuredVia?: "GEMINI_CLOUD_MODEL" | "GEMINI_MODEL" | "VITE_GEMINI_CLOUD_MODEL" | "default";
+  sdkReady: boolean;
+  reason: string;
+  checkedAt: string | null;
+}
+
 export interface HybridTelemetrySnapshot {
   lastExecutionMode: ExecutionMode;
   lastLatencyMs: number;
@@ -153,6 +164,7 @@ export interface HybridTelemetrySnapshot {
   lastRedactions: PiiRedactionEntry[];
   lastModelNote: string;
   nanoStatus: LocalNanoStatus;
+  cloudStatus: CloudGeminiStatus;
   routingPreference: RoutingPreference;
 }
 

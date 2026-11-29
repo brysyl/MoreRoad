@@ -1,15 +1,27 @@
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
   ArrowRight,
   CheckCircle2,
-  Cpu,
   Cloud,
+  Cpu,
   GitBranch,
   GitCommitHorizontal,
+  Loader2,
+  Play,
 } from "lucide-react";
-import type { LocalNanoStatus } from "../../types/decision.ts";
+import {
+  evaluateBranchConstraints,
+  hasHardViolations,
+} from "../../engine/constraints.ts";
+import { routeDecisionSimulation } from "../../engine/localRouter.ts";
+import type {
+  CloudGeminiStatus,
+  DecisionConstraints,
+  ExecutionMode,
+  LocalNanoStatus,
+} from "../../types/decision.ts";
 import type {
   PreviewBranchId,
   PreviewBranchNode,
@@ -17,11 +29,23 @@ import type {
 
 interface HeroBranchPreviewProps {
   nanoStatus: LocalNanoStatus;
+  cloudStatus: CloudGeminiStatus;
   hasSavedWorkspace: boolean;
   onEnterApp: () => void;
 }
 
-const PREVIEW_BRANCHES: Record<PreviewBranchId, PreviewBranchNode> = {
+const SANDBOX_CONSTRAINTS: DecisionConstraints = {
+  timeHorizonDays: 90,
+  budgetCapUsd: 95000,
+  riskTolerance: "balanced",
+  nonNegotiables: [
+    "Preserve 12-month runway floor",
+    "Zero irreversible lock-in",
+  ],
+  redactFinancialFigures: false,
+};
+
+const INITIAL_PREVIEW_BRANCHES: Record<PreviewBranchId, PreviewBranchNode> = {
   main: {
     id: "main",
     name: "main",
@@ -30,8 +54,8 @@ const PREVIEW_BRANCHES: Record<PreviewBranchId, PreviewBranchNode> = {
     statusLabel: "Baseline Root",
     reversibilityScore: 95,
     constraintPassed: true,
-    constraintLabel: "PASSED · Baseline Nominal",
-    constraintDetail: "Within $120k reserve floor and 90-day Q3 commitment gate.",
+    constraintLabel: "PASSED · All Guardrails Verified",
+    constraintDetail: "Within $95,000 cap and 90-day Q3 commitment gate.",
     projected90DayDelta: "+$0 net burn change · 18 mo runway",
     costUsd: 18000,
     timelineDays: 14,
@@ -49,15 +73,15 @@ const PREVIEW_BRANCHES: Record<PreviewBranchId, PreviewBranchNode> = {
     statusLabel: "Blocked by Guardrails",
     reversibilityScore: 22,
     constraintPassed: false,
-    constraintLabel: "BLOCKED · 2 Hard Violations",
+    constraintLabel: "BLOCKED · 4 Hard Violations",
     constraintDetail:
-      "Exceeds $95,000 budget cap by $47,000 and breaches 35/100 reversibility floor.",
+      "Exceeds $95,000 budget cap by $47,000, exceeds 90d horizon by 18d, and breaches reversibility floor.",
     projected90DayDelta: "-$142,000 cash · 11.4 mo runway (-6.6 mo)",
     costUsd: 142000,
     timelineDays: 108,
     riskLevel: "critical",
     summary:
-      "Simultaneous 3-region entity setup, upfront annual lease commitments, and 4 dedicated hires.",
+      "Simultaneous 3-region entity setup, upfront annual lease commitments, and 4 dedicated hires without rollback triggers.",
     tradeOffHighlight:
       "One-way door commitment: unwinding signed leases costs 78% of deployed capital.",
   },
@@ -91,13 +115,228 @@ const ORDERED_PREVIEW_IDS: PreviewBranchId[] = [
 
 export function HeroBranchPreview({
   nanoStatus,
+  cloudStatus,
   hasSavedWorkspace,
   onEnterApp,
 }: HeroBranchPreviewProps) {
+  const [branches, setBranches] = useState<
+    Record<PreviewBranchId, PreviewBranchNode>
+  >(INITIAL_PREVIEW_BRANCHES);
   const [selectedId, setSelectedId] = useState<PreviewBranchId>(
     "fix/capital-preservation"
   );
-  const activeNode = PREVIEW_BRANCHES[selectedId];
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [evalError, setEvalError] = useState<string | null>(null);
+  const [lastLiveRun, setLastLiveRun] = useState<{
+    branchId: PreviewBranchId;
+    executionMode: ExecutionMode;
+    latencyMs: number;
+    modelNote: string;
+  } | null>(null);
+  const evalAbortRef = useRef<AbortController | null>(null);
+
+  const activeNode = branches[selectedId];
+
+  // Deterministic guardrail verification evaluated directly from constraints.ts
+  const activeViolations = useMemo(() => {
+    const draft = {
+      estimatedCostUsd: activeNode.costUsd,
+      estimatedDays: activeNode.timelineDays,
+      riskLevel: activeNode.riskLevel,
+      reversibilityScore: activeNode.reversibilityScore,
+      summary: activeNode.summary,
+      tradeOffs: [
+        {
+          dimension: "Capital & Reversibility",
+          upside: activeNode.projected90DayDelta,
+          downside: activeNode.tradeOffHighlight,
+          weight: 8,
+        },
+      ],
+      checkpoints: [
+        {
+          phase: "01. Gate",
+          dayOffset: Math.max(7, Math.round(activeNode.timelineDays * 0.35)),
+          milestone: "Initial checkpoint",
+          successSignal: "Within cap",
+          failureTrigger: "Burn breach",
+        },
+        {
+          phase: "02. Promotion",
+          dayOffset: activeNode.timelineDays,
+          milestone: "Final promotion",
+          successSignal: "All guardrails green",
+          failureTrigger: "Hard violation",
+        },
+      ],
+    };
+    return evaluateBranchConstraints(
+      draft,
+      activeNode.summary,
+      SANDBOX_CONSTRAINTS
+    );
+  }, [activeNode]);
+
+  const hardViolationsCount = activeViolations.filter(
+    (v) => v.severity === "hard"
+  ).length;
+  const isConstraintPassed = !hasHardViolations(activeViolations);
+
+  const handleSelectBranch = (id: PreviewBranchId) => {
+    setEvalError(null);
+    setSelectedId(id);
+  };
+
+  const handleRunLiveEvaluation = async () => {
+    if (!cloudStatus.supported && !nanoStatus.supported) {
+      setEvalError(cloudStatus.reason);
+      return;
+    }
+
+    evalAbortRef.current?.abort();
+    const controller = new AbortController();
+    evalAbortRef.current = controller;
+
+    setIsEvaluating(true);
+    setEvalError(null);
+
+    try {
+      const target = branches[selectedId];
+      const result = await routeDecisionSimulation({
+        rootTitle: "Q3 Regional Expansion & Treasury Allocation",
+        rawScenario:
+          "Evaluate expanding into European enterprise accounts with $95,000 cap and 90-day execution horizon. Treasury contact: finance@moreroad.dev.",
+        rawParentSummary: branches.main.summary,
+        branchName: target.name,
+        rawHypothesis: target.summary,
+        constraints: SANDBOX_CONSTRAINTS,
+        routingPreference: "auto-hybrid",
+        signal: controller.signal,
+      });
+
+      const computedViolations = evaluateBranchConstraints(
+        result.output,
+        result.sanitizedHypothesis,
+        SANDBOX_CONSTRAINTS
+      );
+      const passed = !hasHardViolations(computedViolations);
+      const hardCount = computedViolations.filter(
+        (v) => v.severity === "hard"
+      ).length;
+
+      setBranches((prev) => ({
+        ...prev,
+        [selectedId]: {
+          ...prev[selectedId],
+          costUsd: result.output.estimatedCostUsd,
+          timelineDays: result.output.estimatedDays,
+          reversibilityScore: result.output.reversibilityScore,
+          riskLevel: result.output.riskLevel,
+          summary: result.output.summary,
+          tradeOffHighlight:
+            result.output.rollbackCostNote ||
+            prev[selectedId].tradeOffHighlight,
+          constraintPassed: passed,
+          statusLabel: passed
+            ? selectedId === "main"
+              ? "Baseline Root"
+              : "Eligible for Merge"
+            : "Blocked by Guardrails",
+          constraintLabel: passed
+            ? "PASSED · All Guardrails Verified"
+            : `BLOCKED · ${hardCount} Hard Violation${hardCount > 1 ? "s" : ""}`,
+          constraintDetail: passed
+            ? `Verified within $${SANDBOX_CONSTRAINTS.budgetCapUsd.toLocaleString("en-US")} cap and ${SANDBOX_CONSTRAINTS.timeHorizonDays}d horizon.`
+            : computedViolations.map((v) => v.message).join(" "),
+        },
+      }));
+
+      setLastLiveRun({
+        branchId: selectedId,
+        executionMode: result.executionMode,
+        latencyMs: result.latencyMs,
+        modelNote: result.modelNote,
+      });
+    } catch (err) {
+      setEvalError(
+        err instanceof Error
+          ? err.message
+          : "Live cloud evaluation failed."
+      );
+    } finally {
+      setIsEvaluating(false);
+    }
+  };
+
+  const renderRuntimeBadge = () => {
+    if (nanoStatus.supported) {
+      return (
+        <>
+          <Cpu className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+          <span className="text-emerald-400">
+            Runtime: On-Device Gemini Nano (active · {nanoStatus.apiSurface})
+          </span>
+        </>
+      );
+    }
+
+    if (cloudStatus.supported && cloudStatus.status === "active") {
+      return (
+        <>
+          <Cloud className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+          <span className="text-zinc-300">
+            Runtime:{" "}
+            <span className="text-emerald-400">
+              Cloud Gemini Fallback (active · {cloudStatus.modelDisplayName ?? "Gemini 4"} · {cloudStatus.model})
+            </span>
+          </span>
+        </>
+      );
+    }
+
+    if (cloudStatus.status === "checking") {
+      return (
+        <>
+          <Loader2
+            className="h-3.5 w-3.5 animate-spin text-cyan-400"
+            aria-hidden="true"
+          />
+          <span className="text-zinc-300">
+            Runtime:{" "}
+            <span className="text-cyan-400">
+              Cloud Gemini Fallback (verifying {cloudStatus.model}...)
+            </span>
+          </span>
+        </>
+      );
+    }
+
+    if (cloudStatus.status === "unconfigured") {
+      return (
+        <>
+          <AlertTriangle className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+          <span className="text-zinc-300">
+            Runtime:{" "}
+            <span className="text-amber-400">
+              Cloud Gemini Fallback (Set GEMINI_API_KEY in Secrets)
+            </span>
+          </span>
+        </>
+      );
+    }
+
+    return (
+      <>
+        <AlertTriangle className="h-3.5 w-3.5 text-red-400" aria-hidden="true" />
+        <span className="text-zinc-300">
+          Runtime:{" "}
+          <span className="text-red-400">
+            Cloud Gemini Fallback (Config Error: {cloudStatus.model || "invalid model"})
+          </span>
+        </span>
+      </>
+    );
+  };
 
   return (
     <section
@@ -136,26 +375,9 @@ export function HeroBranchPreview({
 
           <div
             className="flex items-center gap-2 font-mono text-xs"
-            title={nanoStatus.reason}
+            title={nanoStatus.supported ? nanoStatus.reason : cloudStatus.reason}
           >
-            {nanoStatus.supported ? (
-              <>
-                <Cpu className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                <span className="text-emerald-400">
-                  On-Device Prompt API Ready ({nanoStatus.apiSurface})
-                </span>
-              </>
-            ) : (
-              <>
-                <Cloud className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-                <span className="text-zinc-300">
-                  Runtime:{" "}
-                  <span className="text-cyan-400">
-                    Cloud Gemini Fallback ({nanoStatus.availability})
-                  </span>
-                </span>
-              </>
-            )}
+            {renderRuntimeBadge()}
           </div>
         </div>
 
@@ -233,12 +455,43 @@ export function HeroBranchPreview({
                 </span>
                 <span className="text-zinc-400">Click any branch node</span>
               </div>
-              <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                Cap: $95,000 · Horizon: 90d
-              </span>
+              <div className="flex items-center gap-3">
+                <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                  Cap: $95,000 · Horizon: 90d
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRunLiveEvaluation}
+                  disabled={isEvaluating}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/25 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  {isEvaluating ? (
+                    <Loader2
+                      className="h-3 w-3 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Play className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  <span>{isEvaluating ? "Evaluating..." : "Run Cloud Eval"}</span>
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 p-5 space-y-4">
+              {evalError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-500/40 bg-red-950/35 px-3 py-2 text-xs text-red-200 flex items-center gap-2"
+                >
+                  <AlertTriangle
+                    className="h-3.5 w-3.5 shrink-0 text-red-400"
+                    aria-hidden="true"
+                  />
+                  <span>{evalError}</span>
+                </div>
+              )}
+
               {/* Clickable Mini-Git Branch Graph */}
               <div
                 role="tablist"
@@ -246,7 +499,7 @@ export function HeroBranchPreview({
                 className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
               >
                 {ORDERED_PREVIEW_IDS.map((id) => {
-                  const node = PREVIEW_BRANCHES[id];
+                  const node = branches[id];
                   const isSelected = selectedId === id;
                   return (
                     <button
@@ -254,7 +507,7 @@ export function HeroBranchPreview({
                       type="button"
                       role="tab"
                       aria-selected={isSelected}
-                      onClick={() => setSelectedId(id)}
+                      onClick={() => handleSelectBranch(id)}
                       className={`rounded-lg border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
                         isSelected
                           ? "border-cyan-500/70 bg-zinc-950"
@@ -302,23 +555,34 @@ export function HeroBranchPreview({
                       </span>
                     </p>
                     <p className="mt-0.5 text-xs text-zinc-400">
-                      {activeNode.statusLabel}
+                      {isConstraintPassed
+                        ? selectedId === "main"
+                          ? "Baseline Root"
+                          : "Eligible for Merge"
+                        : "Blocked by Guardrails"}
+                      {lastLiveRun?.branchId === selectedId && (
+                        <span className="ml-2 font-mono text-cyan-400">
+                          · {lastLiveRun.executionMode} ({lastLiveRun.latencyMs}ms)
+                        </span>
+                      )}
                     </p>
                   </div>
 
                   <span
                     className={`inline-flex items-center gap-1.5 font-mono text-xs font-semibold ${
-                      activeNode.constraintPassed
-                        ? "text-emerald-400"
-                        : "text-amber-400"
+                      isConstraintPassed ? "text-emerald-400" : "text-amber-400"
                     }`}
                   >
-                    {activeNode.constraintPassed ? (
+                    {isConstraintPassed ? (
                       <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     ) : (
                       <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
                     )}
-                    <span>{activeNode.constraintLabel}</span>
+                    <span>
+                      {isConstraintPassed
+                        ? "PASSED · All Guardrails Verified"
+                        : `BLOCKED · ${hardViolationsCount} Hard Violation${hardViolationsCount > 1 ? "s" : ""}`}
+                    </span>
                   </span>
                 </div>
 
@@ -367,7 +631,9 @@ export function HeroBranchPreview({
                     <span className="font-medium text-zinc-300">
                       Constraint Check:
                     </span>{" "}
-                    {activeNode.constraintDetail}
+                    {isConstraintPassed
+                      ? activeNode.constraintDetail
+                      : activeViolations.map((v) => v.message).join(" ")}
                   </p>
                   <p className="text-zinc-400 leading-relaxed">
                     <span className="font-medium text-zinc-300">

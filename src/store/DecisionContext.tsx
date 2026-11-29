@@ -18,7 +18,12 @@ import {
   routeDecisionSimulation,
 } from "../engine/localRouter.ts";
 import {
+  DEFAULT_CLOUD_GEMINI_MODEL,
+  getInitialClientCloudStatus,
+} from "../config/cloudModels.ts";
+import {
   CloudSimulatorError,
+  detectCloudGeminiReadiness,
   runCloudBranchComparison,
 } from "../engine/cloudSimulator.ts";
 import {
@@ -194,7 +199,7 @@ function createInitialState(): DecisionTreeState {
     executionMode: "cloud-gemini",
     latencyMs: 642,
     redactionCount: 2,
-    modelNote: "Cloud Gemini (gemini-4-hydrogen)",
+    modelNote: `Cloud Gemini (${DEFAULT_CLOUD_GEMINI_MODEL})`,
   };
 
   const bigBangDraft = {
@@ -258,7 +263,7 @@ function createInitialState(): DecisionTreeState {
     executionMode: "cloud-gemini",
     latencyMs: 590,
     redactionCount: 2,
-    modelNote: "Cloud Gemini (gemini-4-hydrogen)",
+    modelNote: `Cloud Gemini (${DEFAULT_CLOUD_GEMINI_MODEL})`,
   };
 
   const history: CommitHistoryEntry[] = [
@@ -319,13 +324,14 @@ function createInitialState(): DecisionTreeState {
       lastLatencyMs: 642,
       lastRedactionCount: liveSanitized.totalRedacted,
       lastRedactions: liveSanitized.redactions,
-      lastModelNote: "Cloud Gemini (gemini-4-hydrogen)",
+      lastModelNote: `Cloud Gemini (${DEFAULT_CLOUD_GEMINI_MODEL})`,
       nanoStatus: {
         supported: false,
         availability: "unsupported",
         apiSurface: "none",
         reason: "Probing browser on-device AI capability...",
       },
+      cloudStatus: getInitialClientCloudStatus(),
       routingPreference: "auto-hybrid",
     },
   };
@@ -335,6 +341,10 @@ type Action =
   | {
       type: "SET_NANO_STATUS";
       payload: DecisionTreeState["telemetry"]["nanoStatus"];
+    }
+  | {
+      type: "SET_CLOUD_STATUS";
+      payload: DecisionTreeState["telemetry"]["cloudStatus"];
     }
   | {
       type: "SET_ROUTING_PREFERENCE";
@@ -421,6 +431,15 @@ function decisionReducer(
         telemetry: {
           ...state.telemetry,
           nanoStatus: action.payload,
+        },
+      };
+
+    case "SET_CLOUD_STATUS":
+      return {
+        ...state,
+        telemetry: {
+          ...state.telemetry,
+          cloudStatus: action.payload,
         },
       };
 
@@ -847,6 +866,11 @@ export function DecisionProvider({ children }: { children: React.ReactNode }) {
         dispatch({ type: "SET_NANO_STATUS", payload: status });
       }
     });
+    detectCloudGeminiReadiness().then((status) => {
+      if (active) {
+        dispatch({ type: "SET_CLOUD_STATUS", payload: status });
+      }
+    });
     return () => {
       active = false;
     };
@@ -1062,8 +1086,12 @@ export function DecisionProvider({ children }: { children: React.ReactNode }) {
       await clearDecisionTreeFromIndexedDB();
     }
     dispatch({ type: "RESET_TO_SEED" });
-    const nano = await detectLocalNanoAvailability();
+    const [nano, cloud] = await Promise.all([
+      detectLocalNanoAvailability(),
+      detectCloudGeminiReadiness(),
+    ]);
     dispatch({ type: "SET_NANO_STATUS", payload: nano });
+    dispatch({ type: "SET_CLOUD_STATUS", payload: cloud });
   }, []);
 
   const archiveBranch = useCallback((branchId: string) => {

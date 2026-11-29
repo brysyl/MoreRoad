@@ -1,3 +1,4 @@
+import { getInitialClientCloudStatus } from "../config/cloudModels.ts";
 import type {
   CommitHistoryEntry,
   DecisionBranch,
@@ -150,6 +151,9 @@ export function serializeDecisionTreeState(state: DecisionTreeState): string {
         ? state.telemetry.lastRedactions.map((r) => ({ ...r }))
         : [],
       nanoStatus: { ...state.telemetry.nanoStatus },
+      cloudStatus: state.telemetry.cloudStatus
+        ? { ...state.telemetry.cloudStatus }
+        : getInitialClientCloudStatus(),
     },
   };
 
@@ -297,6 +301,7 @@ export function deserializeDecisionTreeState(
             apiSurface: "none",
             reason: "Re-probing browser Prompt API...",
           },
+          cloudStatus: candidate.telemetry.cloudStatus ?? getInitialClientCloudStatus(),
         }
       : {
           lastExecutionMode: "deterministic-fallback",
@@ -310,6 +315,7 @@ export function deserializeDecisionTreeState(
             apiSurface: "none",
             reason: "Re-probing browser Prompt API...",
           },
+          cloudStatus: getInitialClientCloudStatus(),
           routingPreference: "auto-hybrid",
         },
   };

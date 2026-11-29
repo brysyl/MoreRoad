@@ -86,18 +86,46 @@ export function TelemetryBar({ onOpenPiiModal }: TelemetryBarProps) {
           </span>
 
           <div className="flex items-center gap-1.5">
-            <span className="text-zinc-500">Chrome Nano:</span>
+            <span className="text-zinc-500">Cloud Fallback:</span>
+            <span
+              className={`font-mono ${
+                telemetry.cloudStatus.supported
+                  ? "text-emerald-400"
+                  : telemetry.cloudStatus.status === "checking"
+                    ? "text-cyan-400"
+                    : telemetry.cloudStatus.status === "error"
+                      ? "text-red-400"
+                      : "text-amber-400"
+              }`}
+              title={telemetry.cloudStatus.reason}
+            >
+              {telemetry.cloudStatus.supported
+                ? `active (${telemetry.cloudStatus.model})`
+                : telemetry.cloudStatus.status === "checking"
+                  ? `verifying (${telemetry.cloudStatus.model})`
+                  : telemetry.cloudStatus.status === "unconfigured"
+                    ? "Set GEMINI_API_KEY"
+                    : `Invalid Model (${telemetry.cloudStatus.model})`}
+            </span>
+          </div>
+
+          <span className="text-zinc-700" aria-hidden="true">
+            ·
+          </span>
+
+          <div className="flex items-center gap-1.5">
+            <span className="text-zinc-500">Edge Nano:</span>
             <span
               className={`font-mono ${
                 telemetry.nanoStatus.supported
                   ? "text-emerald-400"
-                  : "text-zinc-300"
+                  : "text-zinc-400"
               }`}
               title={telemetry.nanoStatus.reason}
             >
               {telemetry.nanoStatus.supported
-                ? "available"
-                : `${telemetry.nanoStatus.availability} (cloud fallback)`}
+                ? `active (${telemetry.nanoStatus.apiSurface})`
+                : telemetry.nanoStatus.availability}
             </span>
           </div>
 

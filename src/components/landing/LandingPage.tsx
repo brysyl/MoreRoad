@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { ArrowRight } from "lucide-react";
+import { getInitialClientCloudStatus } from "../../config/cloudModels.ts";
+import { detectCloudGeminiReadiness } from "../../engine/cloudSimulator.ts";
 import { detectLocalNanoAvailability } from "../../engine/localRouter.ts";
 import {
   isIndexedDBSupported,
   loadDecisionTreeFromIndexedDB,
 } from "../../engine/persistence.ts";
-import type { LocalNanoStatus } from "../../types/decision.ts";
+import type { CloudGeminiStatus, LocalNanoStatus } from "../../types/decision.ts";
 import type { DecisionPreset } from "../../types/landing.ts";
 import { ComparisonMatrix } from "./ComparisonMatrix.tsx";
 import { HeroBranchPreview } from "./HeroBranchPreview.tsx";
@@ -24,12 +26,18 @@ export function LandingPage({ onEnterApp }: LandingPageProps) {
     apiSurface: "none",
     reason: "Probing browser on-device Prompt API...",
   });
+  const [cloudStatus, setCloudStatus] = useState<CloudGeminiStatus>(
+    () => getInitialClientCloudStatus()
+  );
   const [hasSavedWorkspace, setHasSavedWorkspace] = useState(false);
 
   useEffect(() => {
     let active = true;
     detectLocalNanoAvailability().then((status) => {
       if (active) setNanoStatus(status);
+    });
+    detectCloudGeminiReadiness().then((status) => {
+      if (active) setCloudStatus(status);
     });
 
     if (isIndexedDBSupported()) {
@@ -66,6 +74,7 @@ export function LandingPage({ onEnterApp }: LandingPageProps) {
       <main className="flex-1">
         <HeroBranchPreview
           nanoStatus={nanoStatus}
+          cloudStatus={cloudStatus}
           hasSavedWorkspace={hasSavedWorkspace}
           onEnterApp={() => onEnterApp()}
         />

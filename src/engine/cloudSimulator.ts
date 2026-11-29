@@ -1,6 +1,12 @@
+import {
+  DEFAULT_CLOUD_GEMINI_MODEL,
+  getCloudGeminiModelDisplayName,
+  getInitialClientCloudStatus,
+} from "../config/cloudModels.ts";
 import type {
   BranchComparisonSynthesis,
   BranchSimulationOutput,
+  CloudGeminiStatus,
   DecisionBranch,
   ExecutionMode,
   RiskLevel,
@@ -39,6 +45,95 @@ function isValidOutputShape(data: unknown): data is BranchSimulationOutput {
     Array.isArray(obj.tradeOffs) &&
     Array.isArray(obj.checkpoints)
   );
+}
+
+export async function detectCloudGeminiReadiness(
+  signal?: AbortSignal
+): Promise<CloudGeminiStatus> {
+  const checkedAt = new Date().toISOString();
+  const initialClientStatus = getInitialClientCloudStatus();
+
+  try {
+    const response = await fetch("/api/health", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal,
+    });
+
+    const data = (await response.json().catch(() => null)) as {
+      ok?: boolean;
+      cloudGeminiConfigured?: boolean;
+      cloudGemini?: Partial<CloudGeminiStatus>;
+    } | null;
+
+    if (!response.ok || !data || data.ok !== true) {
+      return {
+        supported: false,
+        status: "error",
+        model: initialClientStatus.model,
+        modelDisplayName: initialClientStatus.modelDisplayName,
+        configuredVia: initialClientStatus.configuredVia,
+        sdkReady: false,
+        reason: `Health probe returned status ${response.status}.`,
+        checkedAt,
+      };
+    }
+
+    const cg = data.cloudGemini;
+    if (cg && typeof cg.status === "string" && typeof cg.model === "string") {
+      return {
+        supported: Boolean(cg.supported && cg.sdkReady),
+        status:
+          cg.status === "active" ||
+          cg.status === "unconfigured" ||
+          cg.status === "error" ||
+          cg.status === "checking"
+            ? cg.status
+            : "error",
+        model: cg.model,
+        modelDisplayName:
+          typeof cg.modelDisplayName === "string"
+            ? cg.modelDisplayName
+            : getCloudGeminiModelDisplayName(cg.model),
+        configuredVia: cg.configuredVia,
+        sdkReady: Boolean(cg.sdkReady),
+        reason:
+          typeof cg.reason === "string"
+            ? cg.reason
+            : "Cloud Gemini readiness status verified.",
+        checkedAt: typeof cg.checkedAt === "string" ? cg.checkedAt : checkedAt,
+      };
+    }
+
+    return {
+      supported: Boolean(data.cloudGeminiConfigured),
+      status: data.cloudGeminiConfigured ? "active" : "unconfigured",
+      model: DEFAULT_CLOUD_GEMINI_MODEL,
+      modelDisplayName: getCloudGeminiModelDisplayName(
+        DEFAULT_CLOUD_GEMINI_MODEL
+      ),
+      configuredVia: "default",
+      sdkReady: Boolean(data.cloudGeminiConfigured),
+      reason: data.cloudGeminiConfigured
+        ? `Cloud Gemini fallback active using ${DEFAULT_CLOUD_GEMINI_MODEL}.`
+        : "Missing GEMINI_API_KEY environment variable. Configure it in Settings > Secrets.",
+      checkedAt,
+    };
+  } catch (err) {
+    return {
+      supported: false,
+      status: "error",
+      model: initialClientStatus.model,
+      modelDisplayName: initialClientStatus.modelDisplayName,
+      configuredVia: initialClientStatus.configuredVia,
+      sdkReady: false,
+      reason:
+        err instanceof Error
+          ? `Cloud fallback health check failed: ${err.message}`
+          : "Cloud fallback health check failed.",
+      checkedAt,
+    };
+  }
 }
 
 export async function runCloudSimulation(
@@ -87,7 +182,7 @@ export async function runCloudSimulation(
     const modelName =
       typeof (data as unknown as Record<string, unknown>).modelName === "string"
         ? ((data as unknown as Record<string, unknown>).modelName as string)
-        : "gemini-4-hydrogen";
+        : DEFAULT_CLOUD_GEMINI_MODEL;
 
     return {
       output: {

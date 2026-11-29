@@ -1,13 +1,17 @@
 import { GoogleGenAI, Type, type GenerateContentResponse } from "@google/genai";
+import {
+  CLOUD_GEMINI_ENV_VARS,
+  validateCloudGeminiModel,
+  type SupportedCloudGeminiModel,
+} from "../config/cloudModels.ts";
 import type {
   BranchComparisonSynthesis,
   BranchSimulationOutput,
+  CloudGeminiStatus,
   DecisionBranch,
   RiskLevel,
   SimulationRequestPayload,
 } from "../types/decision.ts";
-
-const GEMINI_MODEL = "gemini-4-hydrogen";
 
 export class GeminiServiceError extends Error {
   public readonly statusCode: number;
@@ -21,17 +25,121 @@ export class GeminiServiceError extends Error {
   }
 }
 
-function createGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+function readServerModelEnv(): {
+  rawValue: string | undefined;
+  envVarName: "GEMINI_CLOUD_MODEL" | "GEMINI_MODEL";
+} {
+  const primary = process.env[CLOUD_GEMINI_ENV_VARS.model]?.trim();
+  if (primary && primary.length > 0) {
+    return {
+      rawValue: primary,
+      envVarName: CLOUD_GEMINI_ENV_VARS.model,
+    };
+  }
+  const alias = process.env[CLOUD_GEMINI_ENV_VARS.fallbackModelAlias]?.trim();
+  if (alias && alias.length > 0) {
+    return {
+      rawValue: alias,
+      envVarName: CLOUD_GEMINI_ENV_VARS.fallbackModelAlias,
+    };
+  }
+  return {
+    rawValue: undefined,
+    envVarName: CLOUD_GEMINI_ENV_VARS.model,
+  };
+}
+
+export function resolveConfiguredCloudModel(): SupportedCloudGeminiModel {
+  const { rawValue, envVarName } = readServerModelEnv();
+  const validation = validateCloudGeminiModel(rawValue, envVarName);
+  if (!validation.valid) {
+    throw new GeminiServiceError(validation.error, 500, "UNSUPPORTED_MODEL");
+  }
+  return validation.model;
+}
+
+export function getCloudGeminiReadiness(): CloudGeminiStatus {
+  const checkedAt = new Date().toISOString();
+  const { rawValue, envVarName } = readServerModelEnv();
+  const validation = validateCloudGeminiModel(rawValue, envVarName);
+
+  if (!validation.valid) {
+    return {
+      supported: false,
+      status: "error",
+      model: validation.rawModel,
+      configuredVia: envVarName,
+      sdkReady: false,
+      reason: validation.error,
+      checkedAt,
+    };
+  }
+
+  const configuredVia =
+    validation.source === "env" ? envVarName : "default";
+
+  const apiKey = process.env[CLOUD_GEMINI_ENV_VARS.apiKey]?.trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    return {
+      supported: false,
+      status: "unconfigured",
+      model: validation.model,
+      modelDisplayName: validation.displayName,
+      configuredVia,
+      sdkReady: false,
+      reason: `Missing ${CLOUD_GEMINI_ENV_VARS.apiKey} environment variable. Configure ${CLOUD_GEMINI_ENV_VARS.apiKey} in AI Studio Settings > Secrets (or .env) to enable Cloud Gemini (${validation.displayName}).`,
+      checkedAt,
+    };
+  }
+
+  try {
+    new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+    return {
+      supported: true,
+      status: "active",
+      model: validation.model,
+      modelDisplayName: validation.displayName,
+      configuredVia,
+      sdkReady: true,
+      reason: `Cloud Gemini fallback active using ${validation.displayName} (${validation.model}).`,
+      checkedAt,
+    };
+  } catch (err) {
+    return {
+      supported: false,
+      status: "error",
+      model: validation.model,
+      modelDisplayName: validation.displayName,
+      configuredVia,
+      sdkReady: false,
+      reason:
+        err instanceof Error
+          ? `GoogleGenAI SDK initialization failed: ${err.message}`
+          : "GoogleGenAI SDK initialization failed.",
+      checkedAt,
+    };
+  }
+}
+
+function createGeminiClient(): { ai: GoogleGenAI; model: SupportedCloudGeminiModel } {
+  const model = resolveConfiguredCloudModel();
+  const apiKey = process.env[CLOUD_GEMINI_ENV_VARS.apiKey]?.trim();
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     throw new GeminiServiceError(
-      "Server GEMINI_API_KEY is not configured. Set it in Settings > Secrets or use Deterministic Offline mode.",
+      `Missing ${CLOUD_GEMINI_ENV_VARS.apiKey} environment variable. Configure it in AI Studio Settings > Secrets or use Deterministic Offline mode.`,
       503,
       "MISSING_API_KEY"
     );
   }
 
-  return new GoogleGenAI({
+  const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -39,6 +147,8 @@ function createGeminiClient(): GoogleGenAI {
       },
     },
   });
+
+  return { ai, model };
 }
 
 const SIMULATION_RESPONSE_SCHEMA = {
@@ -316,7 +426,7 @@ export async function simulateBranchWithGemini(
   payload: SimulationRequestPayload
 ): Promise<{ output: BranchSimulationOutput; modelName: string; latencyMs: number }> {
   const startedAt = performance.now();
-  const ai = createGeminiClient();
+  const { ai, model } = createGeminiClient();
 
   const prompt = [
     `Decision Title: ${payload.rootTitle}`,
@@ -335,7 +445,7 @@ export async function simulateBranchWithGemini(
   try {
     const response: GenerateContentResponse = await withRetry(() =>
       ai.models.generateContent({
-        model: GEMINI_MODEL,
+        model,
         contents: prompt,
         config: {
           systemInstruction:
@@ -368,7 +478,7 @@ export async function simulateBranchWithGemini(
 
     const output = validateAndNormalizeSimulation(parsed);
     const latencyMs = Math.round(performance.now() - startedAt);
-    return { output, modelName: GEMINI_MODEL, latencyMs };
+    return { output, modelName: model, latencyMs };
   } catch (err) {
     throw mapSdkError(err);
   }
@@ -381,7 +491,7 @@ export async function compareBranchesWithGemini(params: {
   branchB: DecisionBranch;
 }): Promise<BranchComparisonSynthesis> {
   const startedAt = performance.now();
-  const ai = createGeminiClient();
+  const { ai, model } = createGeminiClient();
 
   const summarize = (b: DecisionBranch) =>
     [
@@ -403,7 +513,7 @@ export async function compareBranchesWithGemini(params: {
   try {
     const response: GenerateContentResponse = await withRetry(() =>
       ai.models.generateContent({
-        model: GEMINI_MODEL,
+        model,
         contents: prompt,
         config: {
           systemInstruction:
@@ -439,7 +549,7 @@ export async function compareBranchesWithGemini(params: {
           : "Validate primary checkpoint before merging.",
       executionMode: "cloud-gemini",
       latencyMs,
-      modelName: GEMINI_MODEL,
+      modelName: model,
     };
   } catch (err) {
     throw mapSdkError(err);

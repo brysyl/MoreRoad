@@ -6,6 +6,7 @@ import { fileURLToPath } from "url";
 import {
   compareBranchesWithGemini,
   GeminiServiceError,
+  getCloudGeminiReadiness,
   simulateBranchWithGemini,
 } from "./src/services/geminiService.ts";
 import type { DecisionBranch, SimulationRequestPayload } from "./src/types/decision.ts";
@@ -34,12 +35,12 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: "256kb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {
-    const hasKey = Boolean(
-      process.env.GEMINI_API_KEY &&
-        process.env.GEMINI_API_KEY.trim() !== "" &&
-        process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"
-    );
-    res.json({ ok: true, cloudGeminiConfigured: hasKey });
+    const readiness = getCloudGeminiReadiness();
+    res.json({
+      ok: true,
+      cloudGeminiConfigured: readiness.supported,
+      cloudGemini: readiness,
+    });
   });
 
   app.post("/api/simulate", async (req: Request, res: Response) => {
